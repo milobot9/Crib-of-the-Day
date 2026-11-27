@@ -228,6 +228,7 @@ function checkEasterEggTriggers(finalScore, isMoon, recentScores) {
 const snap = new Audio('assets/audio/card-snap.mp3');
 const load = (k, d) => JSON.parse(localStorage.getItem(k) ?? 'null') ?? d;
 const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+const COIN = `<svg class="coin-svg" viewBox="0 0 20 20" aria-hidden="true"><defs><radialGradient id="cg" cx="35%" cy="30%" r="70%"><stop offset="0%" stop-color="#fef9c3"/><stop offset="45%" stop-color="#f3d27a"/><stop offset="85%" stop-color="#b88928"/><stop offset="100%" stop-color="#855d12"/></radialGradient></defs><circle cx="10" cy="10" r="9" fill="url(#cg)" stroke="#fef08a" stroke-width="1"/><circle cx="10" cy="10" r="6.2" fill="none" stroke="#92400e" stroke-opacity=".45" stroke-width="1"/><path d="M10 6.2v7.6" stroke="#78350f" stroke-opacity=".65" stroke-width="1.6" stroke-linecap="round"/></svg>`;
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 let settings = {
   music: true,
@@ -239,6 +240,7 @@ let settings = {
   comboColors: true,
   hiddenCrib: true,
   freePlayMeter: true,
+  showCeiling: false,
   ...load('cotd_settings', {}),
 };
 let profile = null;
@@ -355,12 +357,105 @@ async function refreshCloudData() {
   if (gamesRes.data) allGames = gamesRes.data.map(mapGame);
   if (profilesRes.data) profiles = profilesRes.data.map(mapProfile);
   if (potRow) livePot = Number(potRow.pot_amount ?? 10);
-if (championsRes.data) champions = championsRes.data;
+  if (championsRes.data) champions = championsRes.data;
   if (challengesRes.data) {
     allChallenges = challengesRes.data;
     await expireStale1v1Challenges();
   }
   renderHud();
+}
+
+async function settlePastDailyPots() {
+  if (!profile) return;
+  const today = todayKey();
+
+  const { data: pastGames, error } = await supabase
+    .from('games')
+    .select('*')
+    .eq('mode', 'daily')
+    .eq('is_moon_shot', false)
+    .lt('date_key', today)
+    .gte('score', 51)
+    .eq('pot_payout', 0);
+
+  if (error || !pastGames || pastGames.length === 0) return;
+
+  const byDate = {};
+  for (const g of pastGames) {
+    (byDate[g.date_key] ??= []).push(g);
+  }
+
+  for (const [dKey, winners] of Object.entries(byDate)) {
+    const { data: existingChamp } = await supabase
+      .from('daily_champions')
+      .select('id')
+      .eq('date_key', dKey)
+      .maybeSingle();
+    if (existingChamp) continue;
+
+    const potRow = await fetchPersistentPotRow();
+    const currentPot = Number(potRow?.pot_amount ?? 10);
+    const pot1Pool = Math.floor(currentPot * 0.40);
+    const pot2Pool = Math.floor(currentPot * 0.60);
+
+    const tier1 = winners.filter(g => g.score >= 51 && g.score <= 55);
+    const tier2 = winners.filter(g => g.score >= 56);
+
+    const pay1 = tier1.length ? Math.max(6, Math.floor(pot1Pool / tier1.length)) : 0;
+    const pay2 = tier2.length ? Math.max(6, Math.floor(pot2Pool / tier2.length)) : 0;
+
+    let totalPaid = 0;
+
+    for (const w of tier1) {
+      const { data: claimed } = await supabase
+        .from('games')
+        .update({ pot_payout: pay1, coins_delta: Number(w.coins_delta || 0) + pay1 })
+        .eq('id', w.id)
+        .eq('pot_payout', 0)
+        .select('*');
+      if (claimed?.length) {
+        totalPaid += pay1;
+        if (w.player_tag === profile.tag) {
+          await changeCoins(pay1);
+        } else {
+          const { data: pRow } = await supabase.from('profiles').select('coins').eq('tag', w.player_tag).maybeSingle();
+          if (pRow) await supabase.from('profiles').update({ coins: Number(pRow.coins) + pay1 }).eq('tag', w.player_tag);
+        }
+      }
+    }
+
+    for (const w of tier2) {
+      const { data: claimed } = await supabase
+        .from('games')
+        .update({ pot_payout: pay2, coins_delta: Number(w.coins_delta || 0) + pay2 })
+        .eq('id', w.id)
+        .eq('pot_payout', 0)
+        .select('*');
+      if (claimed?.length) {
+        totalPaid += pay2;
+        if (w.player_tag === profile.tag) {
+          await changeCoins(pay2);
+        } else {
+          const { data: pRow } = await supabase.from('profiles').select('coins').eq('tag', w.player_tag).maybeSingle();
+          if (pRow) await supabase.from('profiles').update({ coins: Number(pRow.coins) + pay2 }).eq('tag', w.player_tag);
+        }
+      }
+    }
+
+    if (totalPaid > 0) {
+      await adjustDailyPot(-totalPaid);
+    }
+
+    const topWinner = [...winners].sort((a, b) => b.score - a.score)[0];
+    if (topWinner) {
+      await supabase.from('daily_champions').insert({
+        date_key: dKey,
+        player_tag: topWinner.player_tag,
+        winning_score: topWinner.score,
+        board_snapshot: topWinner.board_snapshot,
+      });
+    }
+  }
 }
 
 async function expireStale1v1Challenges() {
@@ -725,24 +820,132 @@ function hasPlayedDailyToday() {
     || allGames.some(g => g.playerTag === profile.tag && g.dateKey === todayKey() && (g.mode === 'daily' || (g.isMoonShot && g.coinsDelta !== 0)));
 }
 
+async function switchProfileByPin(rawPin) {
+  const cleanPin = String(rawPin || '').trim();
+  if (!/^\d{4}$/.test(cleanPin)) {
+    return { ok: false, msg: 'Enter a valid 4-digit PIN.' };
+  }
+  const { data: matches, error } = await supabase
+    .from('profiles')
+    .select('*')
+    .eq('pin', Number(cleanPin))
+    .limit(2);
+
+  if (error) {
+    logSupabaseError('lookup profile by pin', error);
+    return { ok: false, msg: 'Could not check PIN. Try again.' };
+  }
+  if (!matches || matches.length === 0) {
+    return { ok: false, msg: 'No player found with that 4-digit PIN.' };
+  }
+
+  const found = matches[0];
+  await supabase.from('profiles').update({ device_id: deviceId }).eq('tag', found.tag);
+
+  profile = mapProfile({ ...found, device_id: deviceId });
+  save('cotd_profile', profile);
+  game = null;
+  save('cotd_game', null);
+  await refreshCloudData();
+  render();
+  return { ok: true };
+}
+
+function showSwitchUserModal() {
+  if (!profile) return;
+  const m = modal(`<h3>Switch Player Profile</h3>
+    <p style="font-size:12px; opacity:.85; margin:4px 0 10px;">
+      Signed in as <b>${escapeHTML(profile.tag)}</b> (Your PIN: <b>${escapeHTML(profile.pin ?? '----')}</b>).<br>
+      Enter another player's 4-digit PIN below to switch accounts:
+    </p>
+    <div class="row" style="gap:8px; margin:8px 0;">
+      <input type="text" id="switch-pin-input" inputmode="numeric" maxlength="4" placeholder="4-digit PIN" style="flex:1; text-align:center; letter-spacing:4px; font-size:20px;">
+      <button class="btn gold-btn" id="switch-pin-btn" type="button">Switch</button>
+    </div>
+    <p class="error-text" id="switch-pin-err" style="margin:4px 0;"></p>`);
+
+  const pinInput = m.querySelector('#switch-pin-input');
+  const pinBtn = m.querySelector('#switch-pin-btn');
+  const pinErr = m.querySelector('#switch-pin-err');
+
+  pinInput.addEventListener('input', e => {
+    e.target.value = e.target.value.replace(/[^0-9]/g, '').slice(0, 4);
+  });
+
+  const submitPin = async () => {
+    const val = pinInput.value.trim();
+    if (val === String(profile.pin)) {
+      pinErr.textContent = 'You are already signed into this profile.';
+      return;
+    }
+    pinBtn.disabled = true;
+    pinBtn.textContent = 'Switching…';
+    const res = await switchProfileByPin(val);
+    if (res.ok) {
+      m.remove();
+    } else {
+      pinErr.textContent = res.msg;
+      pinBtn.disabled = false;
+      pinBtn.textContent = 'Switch';
+    }
+  };
+
+  pinBtn.onclick = submitPin;
+  pinInput.addEventListener('keydown', e => { if (e.key === 'Enter') submitPin(); });
+  setTimeout(() => pinInput.focus(), 50);
+}
+
 function renderHud() {
   const hud = root.querySelector('#hud');
   if (!hud || !profile) return;
   const showPot = !game || game.mode === 'daily';
-  hud.innerHTML = `<span class="pill">${escapeHTML(profile.tag)}</span><span class="pill">🪙 ${Number(profile.coins)} Coins</span>` +
+  hud.innerHTML = `<button type="button" class="pill" id="hud-tag-btn" title="Tap to switch player with 4-digit PIN" style="cursor:pointer; font-weight:700;">${escapeHTML(profile.tag)} ⇄</button><span class="pill">${COIN} ${Number(profile.coins)} Coins</span>` +
     (showPot ? `<span class="pill">Daily Pot: ${livePot} Coins</span>` : '') +
     (game?.mode === 'daily' && !game.done && Number.isInteger(game.predictedScore) ? `<span class="pill prediction-pill">Prediction: ${game.predictedScore} pts</span>` : '');
+  const tagBtn = hud.querySelector('#hud-tag-btn');
+  if (tagBtn) tagBtn.onclick = showSwitchUserModal;
 }
 
 function renderSignup() {
-  root.innerHTML = `<header><h1>Crib of the Day</h1></header><div class="felt"><h3>Create your Player Tag</h3>
-    <p>Enter 3 letters (A–Z). Your device will be linked to one Player Tag.</p><input type="text" id="ini" maxlength="3" autocomplete="off" aria-label="Three-letter initials"> <button class="btn" id="go">Create Tag</button><p id="signup-error" class="error-text"></p></div>`;
-  root.querySelector('#ini').addEventListener('input', e => { e.target.value = e.target.value.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 3); });
+  root.innerHTML = `<header><h1>Crib of the Day</h1></header><div class="felt">
+    <h3>Create Tag or Sign In</h3>
+    <p>Enter <b>3 letters (A–Z)</b> to create a new Player Tag, or enter your <b>4-digit PIN</b> to load an existing profile.</p>
+    <input type="text" id="ini" maxlength="4" autocomplete="off" placeholder="ACE or 1234" aria-label="Three-letter initials or 4-digit PIN">
+    <button class="btn" id="go">Continue</button>
+    <p id="signup-error" class="error-text"></p>
+  </div>`;
+
+  root.querySelector('#ini').addEventListener('input', e => {
+    const raw = e.target.value.toUpperCase();
+    if (/^\d/.test(raw)) {
+      e.target.value = raw.replace(/[^0-9]/g, '').slice(0, 4);
+    } else {
+      e.target.value = raw.replace(/[^A-Z]/g, '').slice(0, 3);
+    }
+  });
+
   root.querySelector('#go').onclick = async () => {
     const btn = root.querySelector('#go');
     const errorBox = root.querySelector('#signup-error');
-    const initials = root.querySelector('#ini').value.trim().toUpperCase();
-    if (!/^[A-Z]{3}$/.test(initials)) { errorBox.textContent = 'Please enter exactly three letters.'; return; }
+    const val = root.querySelector('#ini').value.trim().toUpperCase();
+
+    if (/^\d{4}$/.test(val)) {
+      btn.disabled = true;
+      btn.textContent = 'Signing in…';
+      const res = await switchProfileByPin(val);
+      if (!res.ok) {
+        errorBox.textContent = res.msg;
+        btn.disabled = false;
+        btn.textContent = 'Continue';
+      }
+      return;
+    }
+
+    if (!/^[A-Z]{3}$/.test(val)) {
+      errorBox.textContent = 'Enter 3 letters (e.g. ACE) or a 4-digit PIN.';
+      return;
+    }
+
     btn.disabled = true;
     btn.textContent = 'Creating…';
     const existing = await supabase.from('profiles').select('*').eq('device_id', deviceId).maybeSingle();
@@ -754,19 +957,19 @@ function renderSignup() {
       render();
       return;
     }
-    const highest = await supabase.from('profiles').select('tag_number').eq('initials', initials).order('tag_number', { ascending: false }).limit(1).maybeSingle();
+    const highest = await supabase.from('profiles').select('tag_number').eq('initials', val).order('tag_number', { ascending: false }).limit(1).maybeSingle();
     logSupabaseError('find highest profile tag number', highest.error);
     const tagNumber = Number(highest.data?.tag_number ?? 0) + 1;
     const pin = Math.floor(1000 + Math.random() * 9000);
-    const created = await supabase.from('profiles').insert({ tag: `${initials}#${tagNumber}`, initials, tag_number: tagNumber, pin, device_id: deviceId, coins: 100 }).select('*').single();
+    const created = await supabase.from('profiles').insert({ tag: `${val}#${tagNumber}`, initials: val, tag_number: tagNumber, pin, device_id: deviceId, coins: 100 }).select('*').single();
     logSupabaseError('create player profile', created.error);
     if (!created.data) {
       errorBox.textContent = 'Could not create your tag. Please try again.';
       btn.disabled = false;
-      btn.textContent = 'Create Tag';
+      btn.textContent = 'Continue';
       return;
     }
-   profile = mapProfile(created.data);
+    profile = mapProfile(created.data);
     save('cotd_profile', profile);
     await refreshCloudData();
     render();
@@ -1072,7 +1275,7 @@ const search1v1 = main.querySelector('#home-1v1-search');
   const msg1v1 = main.querySelector('#home-1v1-msg');
   const friendActions = main.querySelector('#home-friend-actions');
 
-  const hasPlayedRuleTodayWith = (rival, ruleKey) => allChallenges.some(c => {
+  const getTodayMatchesForRule = (rival, ruleKey) => allChallenges.filter(c => {
     if (c.date_key !== todayKey() || c.status === 'expired') return false;
     const samePair = (c.challenger_tag === profile.tag && c.opponent_tag === rival)
       || (c.challenger_tag === rival && c.opponent_tag === profile.tag);
@@ -1081,24 +1284,45 @@ const search1v1 = main.querySelector('#home-1v1-search');
     return cRule === ruleKey;
   });
 
+  const getNext1v1Tier = (rival, ruleKey) => {
+    const matches = getTodayMatchesForRule(rival, ruleKey);
+    const hasActive = matches.some(c => c.status !== 'completed');
+    if (hasActive) return { blocked: true, label: 'Active' };
+    if (matches.length === 0) return { blocked: false, stake: 2, badge: `2${COIN}` };
+    const usedDoubleOrNothing = matches.some(c => Number(c.stake) === 4);
+    if (!usedDoubleOrNothing) {
+      return { blocked: false, stake: 4, isDouble: true, badge: `Double or Nothing (4${COIN})` }; } return { blocked: false, stake: 0, isFreeRematch: true, badge: `Free (0${COIN})` };
+  };
+
   const renderRivalChallengeCard = (tag, showRemoveFriend = false) => {
-    const regDone = hasPlayedRuleTodayWith(tag, 'best_3_of_4');
-    const moonDone = hasPlayedRuleTodayWith(tag, 'moon_best_3_of_4');
-    const sabDone = hasPlayedRuleTodayWith(tag, 'sabotage_4');
+    const reg = getNext1v1Tier(tag, 'best_3_of_4');
+    const moon = getNext1v1Tier(tag, 'moon_best_3_of_4');
+    const sab = getNext1v1Tier(tag, 'sabotage_4');
     const isFriend = getMyFriends().includes(tag);
+
+    const renderModeBtns = (tier, type, icon, name) => {
+      if (tier.blocked) {
+        return `<button class="btn small" disabled>${icon}${name} (In Progress)</button>`;
+      }
+      if (tier.isDouble) {
+        return `<button class="btn small gold-btn" data-send-rival="${escapeHTML(tag)}" data-send-type="${type}" data-send-stake="4">${icon} ${name}: Double or Nothing (4${COIN})</button>
+                <button class="btn small" data-send-rival="${escapeHTML(tag)}" data-send-type="${type}" data-send-stake="0">${icon}${name}: Free</button>`;
+      }
+      return `<button class="btn small ${tier.stake > 0 ? 'gold-btn' : ''}" data-send-rival="${escapeHTML(tag)}" data-send-type="${type}" data-send-stake="${tier.stake}">${icon} ${name} (${tier.badge})</button>`;
+    };
+
     return `<div class="row" style="padding:6px 8px; margin:4px 0; border-radius:8px; background:rgba(255,255,255,.06); gap:6px; flex-wrap:wrap;">
       <div style="display:flex; align-items:center; gap:6px;">
         <b style="font-size:13px;">${escapeHTML(tag)}</b>
         <button type="button" class="btn small" data-toggle-friend="${escapeHTML(tag)}" style="padding:2px 6px; font-size:11px;">${showRemoveFriend ? '✕ Remove' : (isFriend ? '★ Friend' : '+ Friend')}</button>
       </div>
       <div style="display:flex; gap:5px; flex-wrap:wrap;">
-        <button class="btn small gold-btn" data-send-rival="${escapeHTML(tag)}" data-send-type="regular" ${regDone ? 'disabled' : ''}>⚔️ Regular ${regDone ? '(Done)' : '(2🪙)'}</button>
-        <button class="btn small" data-send-rival="${escapeHTML(tag)}" data-send-type="moon" ${moonDone ? 'disabled' : ''}>🌙 Moon ${moonDone ? '(Done)' : '(2🪙)'}</button>
-        <button class="btn small" data-send-rival="${escapeHTML(tag)}" data-send-type="sabotage" ${sabDone ? 'disabled' : ''}>🔥 Sabotage ${sabDone ? '(Done)' : '(2🪙)'}</button>
+        ${renderModeBtns(reg, 'regular', '⚔️', 'Regular')}
+        ${renderModeBtns(moon, 'moon', '🌙', 'Moon')}
+        ${renderModeBtns(sab, 'sabotage', '🔥', 'Sabotage')}
       </div>
     </div>`;
   };
-
   const bindChallengeContainer = container => {
     container.querySelectorAll('[data-toggle-friend]').forEach(btn => btn.onclick = async () => {
       const tag = btn.getAttribute('data-toggle-friend');
@@ -1111,13 +1335,15 @@ const search1v1 = main.querySelector('#home-1v1-search');
     container.querySelectorAll('[data-send-rival]').forEach(btn => btn.onclick = async () => {
       const rival = btn.getAttribute('data-send-rival');
       const sendType = btn.getAttribute('data-send-type');
+      const stake = Number(btn.getAttribute('data-send-stake') ?? 2);
       const isMoonBattle = sendType === 'moon';
       const isSabotage = sendType === 'sabotage';
       const ruleKey = isSabotage ? 'sabotage_4' : (isMoonBattle ? 'moon_best_3_of_4' : 'best_3_of_4');
-      const modeLabel = isSabotage ? 'Sabotage' : (isMoonBattle ? 'Shoot the Moon' : 'Regular');
 
-      if (hasPlayedRuleTodayWith(rival, ruleKey)) { msg1v1.textContent = `You already have a ${modeLabel} 1v1 with ${rival} today.`; return; }
-      if (Number(profile.coins) < 2) { msg1v1.textContent = 'You need at least 2 Coins to send a 1v1.'; return; }
+      const existingActive = getTodayMatchesForRule(rival, ruleKey).some(c => c.status !== 'completed');
+      if (existingActive) { msg1v1.textContent = `Finish your active match with ${rival} first.`; return; }
+      if (stake > 0 && Number(profile.coins) < stake) { msg1v1.textContent = `You need at least ${stake} Coins to send this challenge.`; return; }
+
       btn.disabled = true;
       const prevText = btn.textContent;
       btn.textContent = 'Sending…';
@@ -1125,7 +1351,7 @@ const search1v1 = main.querySelector('#home-1v1-search');
         challenger_tag: profile.tag,
         opponent_tag: rival,
         date_key: todayKey(),
-        stake: 2,
+        stake,
         is_moon_battle: isMoonBattle,
         scoring_rule: ruleKey,
         status: 'pending',
@@ -1140,7 +1366,7 @@ const search1v1 = main.querySelector('#home-1v1-search');
         btn.textContent = prevText;
         return;
       }
-      await changeCoins(-2);
+      if (stake > 0) await changeCoins(-stake);
       allChallenges = [created, ...allChallenges];
       active1v1Id = created.id;
       startGame('1v1', isMoonBattle, null, isMoonBattle, isSabotage);
@@ -1204,7 +1430,7 @@ const search1v1 = main.querySelector('#home-1v1-search');
       return;
     }
 
-    const stake = Number(ch.stake || 2);
+    const stake = Number(ch.stake ?? 2);
     const isChallenger = String(ch.challenger_tag).toUpperCase() === profile.tag;
     const myScores = Array.isArray(isChallenger ? ch.challenger_scores : ch.opponent_scores)
       ? (isChallenger ? ch.challenger_scores : ch.opponent_scores)
@@ -1848,6 +2074,144 @@ function openSabotageResumedDraft(ch) {
   render();
 }
 
+function computeMaxGridCeiling(gridCards, cribCards, cutCard) {
+  const valid = (gridCards || []).filter(Boolean);
+  if (valid.length < 16 || !cutCard) return null;
+
+  const cribPts = total(scoreHand(cribCards, cutCard, true)) + (cutCard.r === 11 ? 2 : 0);
+
+  const handScores = new Map();
+  const keyOf = (a, b, c, d) => (1 << a) | (1 << b) | (1 << c) | (1 << d);
+  for (let a = 0; a < 13; a++) {
+    for (let b = a + 1; b < 14; b++) {
+      for (let c = b + 1; c < 15; c++) {
+        for (let d = c + 1; d < 16; d++) {
+          const pts = total(scoreHand([valid[a], valid[b], valid[c], valid[d]], cutCard, false));
+          handScores.set(keyOf(a, b, c, d), pts);
+        }
+      }
+    }
+  }
+
+  let bestColsScore = -1;
+  let bestGroups = [];
+  const currentGroups = [];
+
+  function search(usedMask, colsDone, acc) {
+    if (colsDone === 4) {
+      if (acc > bestColsScore) {
+        bestColsScore = acc;
+        bestGroups = currentGroups.map(g => [...g]);
+      }
+      return;
+    }
+    let first = 0;
+    while (usedMask & (1 << first)) first++;
+    for (let b = first + 1; b < 14; b++) {
+      if (usedMask & (1 << b)) continue;
+      for (let c = b + 1; c < 15; c++) {
+        if (usedMask & (1 << c)) continue;
+        for (let d = c + 1; d < 16; d++) {
+          if (usedMask & (1 << d)) continue;
+          const m = keyOf(first, b, c, d);
+          currentGroups.push([first, b, c, d]);
+          search(usedMask | m, colsDone + 1, acc + handScores.get(m));
+          currentGroups.pop();
+        }
+      }
+    }
+  }
+  search(0, 0, 0);
+
+  // Align each optimal group to the original column (0..3) it shares the most cards with
+  const origCols = [0, 1, 2, 3].map(c => new Set([0, 1, 2, 3].map(r => r * 4 + c)));
+  const perms = [
+    [0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3], [0, 2, 3, 1], [0, 3, 1, 2], [0, 3, 2, 1],
+    [1, 0, 2, 3], [1, 0, 3, 2], [1, 2, 0, 3], [1, 2, 3, 0], [1, 3, 0, 2], [1, 3, 2, 0],
+    [2, 0, 1, 3], [2, 0, 3, 1], [2, 1, 0, 3], [2, 1, 3, 0], [2, 3, 0, 1], [2, 3, 1, 0],
+    [3, 0, 1, 2], [3, 0, 2, 1], [3, 1, 0, 2], [3, 1, 2, 0], [3, 2, 0, 1], [3, 2, 1, 0],
+  ];
+  let bestPerm = perms[0];
+  let bestOverlap = -1;
+  for (const p of perms) {
+    let overlap = 0;
+    for (let c = 0; c < 4; c++) {
+      for (const idx of bestGroups[p[c]]) {
+        if (origCols[c].has(idx)) overlap++;
+      }
+    }
+    if (overlap > bestOverlap) {
+      bestOverlap = overlap;
+      bestPerm = p;
+    }
+  }
+
+  const optimalGrid = Array(16).fill(null);
+  const movedFlags = Array(16).fill(false);
+  const optimalColScores = [0, 0, 0, 0, cribPts];
+
+  for (let c = 0; c < 4; c++) {
+    const grp = bestGroups[bestPerm[c]];
+    // Keep cards that stayed in column c in their original row if possible
+    const sortedGrp = [...grp].sort((i1, i2) => {
+      const stay1 = (i1 % 4) === c ? 0 : 1;
+      const stay2 = (i2 % 4) === c ? 0 : 1;
+      return stay1 - stay2 || Math.floor(i1 / 4) - Math.floor(i2 / 4);
+    });
+    for (let r = 0; r < 4; r++) {
+      const srcIdx = sortedGrp[r];
+      optimalGrid[r * 4 + c] = valid[srcIdx];
+      movedFlags[r * 4 + c] = (srcIdx % 4) !== c;
+    }
+    optimalColScores[c] = total(scoreHand([0, 1, 2, 3].map(r => optimalGrid[r * 4 + c]), cutCard, false));
+  }
+
+  return {
+    maxScore: bestColsScore + cribPts,
+    optimalGrid,
+    movedFlags,
+    optimalColScores,
+  };
+}
+
+function showOptimalBoardModal(ceilingData, actualGrid, cribCards, cutCard, actualTotal) {
+  if (!ceilingData) return;
+  const { maxScore, optimalGrid, movedFlags, optimalColScores } = ceilingData;
+  const diff = maxScore - actualTotal;
+
+  let cellsHTML = '';
+  for (let r = 0; r < 4; r++) {
+    for (let c = 0; c < 4; c++) {
+      const idx = r * 4 + c;
+      const card = optimalGrid[idx];
+      const moved = movedFlags[idx];
+      const highlight = moved
+        ? 'style="box-shadow: 0 0 0 2.5px #facc15, 0 0 12px rgba(250, 204, 21, 0.9); z-index: 2;"'
+        : 'style="opacity: 0.72;"';
+      cellsHTML += `<div class="cell">${card ? cardHTML(card).replace('<div class="card ', `<div ${highlight} class="card `) : ''}</div>`;
+    }
+    const cribCard = cribCards[r];
+    cellsHTML += `<div class="cell crib" style="opacity:0.72;">${cribCard ? cardHTML(cribCard) : ''}</div>`;
+  }
+
+  const m = modal(`<h3>Optimal Board: ${maxScore} pts <span style="font-size:13px; color:#fde047;">(+${diff} pts)</span></h3>
+    <p style="font-size:12px; opacity:.9; margin:4px 0 8px;">
+      Glowing gold cards (<span style="color:#fde047; font-weight:700;">■</span>) were placed in a different column to unlock the maximum score. Dimmed cards stayed in the same column.
+    </p>
+    <div class="tray cut" style="margin:0 auto 8px;"><div class="lbl">CUT CARD</div><div class="slot">${cardHTML(cutCard)}</div></div>
+    <div class="grid">${cellsHTML}</div>
+    <div class="scores" style="margin-top:6px;">
+      ${['Hand 1', 'Hand 2', 'Hand 3', 'Hand 4', 'Crib'].map((lbl, i) => {
+        const yours = Number(game?.scores?.[i] ?? 0);
+        const opt = optimalColScores[i];
+        const delta = opt - yours;
+        const tag = delta > 0 ? `<span style="color:#4ade80; font-size:10px;"> (+${delta})</span>` : (delta < 0 ? `<span style="color:#f87171; font-size:10px;"> (${delta})</span>` : '');
+        return `<div class="sc">${lbl}<b>${opt}</b>${tag}</div>`;
+      }).join('')}
+    </div>`);
+  m.classList.add('hand-viewer-overlay');
+}
+
 function showResult() {
   const box = root.querySelector('#result');
   if (!box) return;
@@ -2046,11 +2410,29 @@ function showResult() {
         : (more1v1 ? `Play Hand ${handsDone + 1}/4` : '1v1 Hands Complete (4/4)'))
     : 'Replay';
 
-  box.innerHTML = `<div class="felt result-card" style="text-align:center"><h3>Total: ${game.finalTotalScore ?? game.total} points ${goal}</h3>
+  const actualScore = Number(game.finalTotalScore ?? game.total);
+  const ceilingData = settings.showCeiling ? computeMaxGridCeiling(game.grid, game.crib, game.cut) : null;
+  const ceilingMax = ceilingData ? ceilingData.maxScore : null;
+  const leftOnTable = ceilingMax !== null ? Math.max(0, ceilingMax - actualScore) : null;
+  const ceilingHTML = leftOnTable !== null
+    ? `<div style="margin:6px 0; padding:6px 8px; border-radius:8px; background:rgba(250,204,21,.12); border:1px solid rgba(250,204,21,.45); font-size:12px; color:#fde047;">
+        📊 Optimal Board Max: <b>${ceilingMax} pts</b> (${leftOnTable === 0 ? 'Perfect board!' : `${leftOnTable} pts left on the table`})
+        ${leftOnTable > 0 ? `<div style="margin-top:5px;"><button type="button" class="btn small gold-btn" id="view-optimal-btn" style="font-size:11px; padding:3px 10px;">🔍 View Optimal Board</button></div>` : ''}
+      </div>`
+    : '';
+
+  box.innerHTML = `<div class="felt result-card" style="text-align:center"><h3>Total: ${actualScore} points ${goal}</h3>
+    ${ceilingHTML}
     ${predictionResult}
     ${is1v1 ? `<p>⚔️ 1v1 Progress: <b>${handsDone}/4 Hands Played</b>${game.effective1v1Label ? `<br><small>${escapeHTML(game.effective1v1Label)}</small>` : ''}</p>` : ''}
     ${game.mode === 'daily' ? `<p>Coins: ${game.delta >= 0 ? '+' : ''}${game.delta}${game.total >= 51 && !game.moon ? ' · Pot share settles at midnight' : ''}</p>` : ''}
     <div class="row"><button class="btn" id="replay" style="flex:1" ${is1v1 && !more1v1 ? 'disabled' : ''}>${replayLabel}</button><button class="btn" id="back" style="flex:1">Back to Home</button></div></div>`;
+
+  const optBtn = box.querySelector('#view-optimal-btn');
+  if (optBtn && ceilingData) {
+    optBtn.onclick = () => showOptimalBoardModal(ceilingData, game.grid, game.crib, game.cut, actualScore);
+  }
+
   box.querySelector('#replay').onclick = () => {
     if (is1v1) {
       if (!more1v1) return;
@@ -2093,6 +2475,7 @@ function showSettings() {
     <label class="row">Card Combo Glow <input type="checkbox" data-k="comboColors" ${settings.comboColors ? 'checked' : ''}></label>
     <label class="row">Hidden Crib (Dramatic Flip) <input type="checkbox" data-k="hiddenCrib" ${settings.hiddenCrib ? 'checked' : ''}></label>
     <label class="row">Free Play Payout Meter <input type="checkbox" data-k="freePlayMeter" ${settings.freePlayMeter ? 'checked' : ''}></label>
+    <label class="row">Points Left on Table <input type="checkbox" data-k="showCeiling" ${settings.showCeiling ? 'checked' : ''}></label>
     <label class="row">Quick Play <input type="checkbox" data-k="quick" ${settings.quick ? 'checked' : ''}></label>
     <label class="row">Show Why Points Scored <input type="checkbox" data-k="why" ${settings.why ? 'checked' : ''}></label>
     <label class="row">Scoring Animation Speed <span id="spv">${Number(settings.speed).toFixed(2)}s</span>
@@ -2101,7 +2484,7 @@ function showSettings() {
     settings[input.dataset.k] = input.checked;
     save('cotd_settings', settings);
     if (settings.music) ensureMusicPlaying(); else music.pause();
-    if (game && input.dataset.k === 'freePlayMeter') renderBoard();
+    if (game && (input.dataset.k === 'freePlayMeter' || input.dataset.k === 'showCeiling')) renderBoard();
   });
   const spSlider = m.querySelector('#sp');
   if (spSlider) {
@@ -2780,6 +3163,7 @@ function viewHand(g) {
     <div class="grid" id="vh-grid" style="margin-top:6px"></div>
     <div class="scores" id="vh-scores" style="margin-top:6px"></div>
     <div id="vh-breakdown" style="font-size:11px; opacity:.85; text-align:center; margin-top:6px; min-height:16px;"></div>`);
+  m.classList.add('hand-viewer-overlay');
 
   const runScoreReplay = async () => {
     const token = ++replayToken;
@@ -3001,6 +3385,8 @@ async function boot() {
     localStorage.setItem('cotd_device_id', deviceId);
   }
   await findProfileForDevice();
+  await refreshCloudData();
+  await settlePastDailyPots();
   await refreshCloudData();
   if (!profile) {
     game = null;
