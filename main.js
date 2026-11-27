@@ -1213,10 +1213,11 @@ const inboxHTML = activeToday.map(c => {
 
     <div class="row">
       <button class="btn" id="free" style="flex:1">Free Play</button>
-      <button class="btn" id="toggle-1v1" style="flex:1">⚔️ 1v1 ${pendingCount ? `(${pendingCount})` : ''}</button>
+      <button class="btn" id="toggle-1v1" style="flex:1">⚔️ 1v1 Arena${pendingCount ? ` (${pendingCount})` : ''}</button>
     </div>
     <div class="row">
       <button class="btn" id="my-stats-btn" style="flex:1">📊 My Stats</button>
+      <button class="btn" id="friends-btn" style="flex:1">⭐ Friends</button>
       <button class="btn" id="lb" style="flex:1">🏆 Leaderboards</button>
     </div>
 
@@ -1276,6 +1277,7 @@ const inboxHTML = activeToday.map(c => {
   main.querySelector('#free').onclick = () => startGame('free', moonBox.checked, null);
   main.querySelector('#my-stats-btn').onclick = showStatsModal;
   main.querySelector('#lb').onclick = showLeaderboardsModal;
+  main.querySelector('#friends-btn').onclick = showFriendsModal;
 
  const hub1v1 = main.querySelector('#hub-1v1');
   main.querySelector('#toggle-1v1').onclick = async () => {
@@ -1956,6 +1958,7 @@ async function finishGame() {
   if (game.mode === 'daily' && delta !== 0) await adjustDailyPot(-delta);
   if (delta) await changeCoins(delta);
 
+  const ceilingSnap = computeMaxGridCeiling(game.grid, game.crib, game.cut, Boolean(settings.autofill));
   const row = {
     player_tag: profile.tag,
     mode: game.moon ? 'moon' : game.mode,
@@ -1964,8 +1967,17 @@ async function finishGame() {
     coins_delta: delta,
     pot_payout: game.potPayout,
     date_key: todayKey(),
-    board_snapshot: { grid: game.grid, crib: game.crib, cut: game.cut, scores: game.scores, autofill: Boolean(settings.autofill) },
-  };const inserted = await supabase.from('games').insert(row).select('*').single();
+    board_snapshot: {
+      grid: game.grid,
+      crib: game.crib,
+      cut: game.cut,
+      scores: game.scores,
+      autofill: Boolean(settings.autofill),
+      maxScore: ceilingSnap ? ceilingSnap.maxScore : null,
+      mistakeRows: ceilingSnap ? ceilingSnap.rowMistakeInfo.filter(r => r.swappedCount > 0).map(r => r.row) : [],
+    },
+  };
+  const inserted = await supabase.from('games').insert(row).select('*').single();
   logSupabaseError('insert completed game', inserted.error);
   game.recordSaved = !inserted.error;
   game.finishing = false;
@@ -2663,14 +2675,124 @@ function gameRows(list, extra) {
     </tr>`;
   }).join('') || '<tr><td colspan="5">No saved games yet</td></tr>'}</tbody></table>`;
 }
+const CEILING_STORE_KEY = 'cotd_ceiling_store_v1';
+const globalCeilingCache = new Map();
+let persistedCeilingStore = load(CEILING_STORE_KEY, {});
+let saveCeilingTimer = null;
+
+function flushCeilingStore() {
+  clearTimeout(saveCeilingTimer);
+  saveCeilingTimer = setTimeout(() => {
+    try {
+      save(CEILING_STORE_KEY, persistedCeilingStore);
+    } catch (e) {
+      console.warn('Could not persist ceiling cache:', e);
+    }
+  }, 250);
+}
+
+function getGameCeilingMetrics(g) {
+  if (!g?.boardSnapshot) return null;
+  const idKey = String(g.id);
+  const snap = g.boardSnapshot;
+
+  // 1. Check permanent localStorage cache first (0ms)
+  const stored = persistedCeilingStore[idKey];
+  if (stored && typeof stored.maxScore === 'number') {
+    const left = Math.max(0, stored.maxScore - Number(g.score));
+    return {
+      game: g,
+      maxScore: stored.maxScore,
+      left,
+      efficiency: stored.maxScore > 0 ? Math.min(100, (Number(g.score) / stored.maxScore) * 100) : 100,
+      mistakeRows: Array.isArray(stored.mistakeRows) ? stored.mistakeRows : [],
+    };
+  }
+
+  // 2. Check if already stored on the snapshot itself (for newly finished games)
+  if (typeof snap.maxScore === 'number') {
+    const mistakeRows = Array.isArray(snap.mistakeRows) ? snap.mistakeRows : [];
+    persistedCeilingStore[idKey] = { maxScore: snap.maxScore, mistakeRows };
+    flushCeilingStore();
+    const left = Math.max(0, snap.maxScore - Number(g.score));
+    return {
+      game: g,
+      maxScore: snap.maxScore,
+      left,
+      efficiency: snap.maxScore > 0 ? Math.min(100, (Number(g.score) / snap.maxScore) * 100) : 100,
+      mistakeRows,
+    };
+  }
+
+  // 3. Otherwise solve once and save to localStorage forever
+  const res = computeMaxGridCeiling(snap.grid, snap.crib, snap.cut, snap.autofill !== false);
+  if (!res) return null;
+  const mistakeRows = res.rowMistakeInfo.filter(r => r.swappedCount > 0).map(r => r.row);
+  persistedCeilingStore[idKey] = { maxScore: res.maxScore, mistakeRows };
+  flushCeilingStore();
+  globalCeilingCache.set(idKey, res);
+
+  const left = Math.max(0, res.maxScore - Number(g.score));
+  return {
+    game: g,
+    maxScore: res.maxScore,
+    left,
+    efficiency: res.maxScore > 0 ? Math.min(100, (Number(g.score) / res.maxScore) * 100) : 100,
+    mistakeRows,
+  };
+}
+
+function getFullCeilingDetail(g) {
+  if (!g?.boardSnapshot) return null;
+  const idKey = String(g.id);
+  if (globalCeilingCache.has(idKey)) return globalCeilingCache.get(idKey);
+  const snap = g.boardSnapshot;
+  const res = computeMaxGridCeiling(snap.grid, snap.crib, snap.cut, snap.autofill !== false);
+  if (res) {
+    globalCeilingCache.set(idKey, res);
+    const mistakeRows = res.rowMistakeInfo.filter(r => r.swappedCount > 0).map(r => r.row);
+    persistedCeilingStore[idKey] = { maxScore: res.maxScore, mistakeRows };
+    flushCeilingStore();
+  }
+  return res;
+}
+
+function hydrateCeilingStoreInBackground(gamesList) {
+  const uncached = gamesList.filter(g => g?.boardSnapshot && !persistedCeilingStore[String(g.id)]);
+  if (!uncached.length) return;
+  let idx = 0;
+  const processBatch = () => {
+    const end = Math.min(idx + 12, uncached.length);
+    for (; idx < end; idx++) {
+      getGameCeilingMetrics(uncached[idx]);
+    }
+    if (idx < uncached.length) {
+      setTimeout(processBatch, 30);
+    }
+  };
+  setTimeout(processBatch, 400);
+}
+
+function analyzeGamesCeiling(gamesList, maxToAnalyze = 30) {
+  const slice = maxToAnalyze === Infinity ? gamesList : gamesList.slice(0, maxToAnalyze);
+  const analyzed = [];
+  for (const g of slice) {
+    const entry = getGameCeilingMetrics(g);
+    if (entry) analyzed.push(entry);
+  }
+  return analyzed;
+}
+
 async function showStatsModal() {
   await refreshCloudData();
 
   let activeDataset = 'standard';
   let activeLimit = 'all';
   let winsOnly = false;
+  let histVisibleCount = 30;
+  let lotVisibleCount = 30;
 
-  const m = modal(`<h2>📊 My Stats &amp; Rivals</h2>
+  const m = modal(`<h2>📊 My Stats</h2>
     <div class="profile-card">
       <div>
         <div class="eyebrow">YOUR PROFILE</div>
@@ -2701,7 +2823,7 @@ async function showStatsModal() {
             <button class="tab-pill" data-s1v1="lowest">Lowest</button>
           </div>
         </div>
-        <div id="history-1v1-boxes" style="max-height:240px; overflow-y:auto; margin-top:8px;"></div>
+        <div id="history-1v1-boxes" style="max-height:220px; overflow-y:auto; margin-top:8px;"></div>
       </section>`;
     })()}
 
@@ -2723,11 +2845,12 @@ async function showStatsModal() {
         <button class="btn small" id="toggle-wins">All Games</button>
       </div>
       <div class="history-scroll" id="personal-history-table"></div>
+      <div id="personal-history-more"></div>
     </section>
 
     <section class="stats-summary-card" style="margin-top:8px;" id="left-on-table-card">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
-        <h3 style="margin:0;">📊 Points Left on Table (Advanced)</h3>
+        <h3 style="margin:0;">📊 Points Left on Table</h3>
         <span style="font-size:11px; opacity:.8;" id="lot-scope-badge">Standard · All-Time</span>
       </div>
       <div id="lot-stats-body"></div>
@@ -2736,35 +2859,7 @@ async function showStatsModal() {
         <span style="font-size:11px; opacity:.75;">Actual vs Optimal</span>
       </div>
       <div class="history-scroll" id="lot-history-table"></div>
-    </section>
-
-    <section class="stats-summary-card" style="margin-top:8px;">
-      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
-        <h3 style="margin:0;">⭐ Friends Circle &amp; Group Stats</h3>
-        <div class="pill-tabs sub" id="friends-ds-tabs" style="margin:0;">
-          <button class="tab-pill active" data-fds="standard">Standard</button>
-          <button class="tab-pill" data-fds="moon">Moon</button>
-        </div>
-      </div>
-      <div class="pill-tabs sub" id="friends-lim-tabs" style="margin:6px 0;">
-        <button class="tab-pill active" data-flim="all">All-Time</button>
-        <button class="tab-pill" data-flim="100">Last 100</button>
-        <button class="tab-pill" data-flim="30">Last 30</button>
-        <button class="tab-pill" data-flim="10">Last 10</button>
-      </div>
-      <div id="friends-group-stats"></div>
-      <div style="font-size:11px; opacity:.8; margin-top:6px;">Tap any friend below to view their individual Head-to-Head stats:</div>
-      <div class="friend-pill-row" id="boards-friend-pills"></div>
-    </section>
-
-    <section class="compare-search"><h3>Compare Against Another Player</h3>
-      <div class="compare-search-row">
-        <input type="search" id="tag-search" placeholder="Player tag (ACE#1) or initials (ACE)" autocomplete="off">
-        <button class="btn" id="tag-search-btn">Search</button>
-      </div>
-      <label class="moon-compare-toggle"><input type="checkbox" id="compare-moon"> Compare Shooting the Moon stats</label>
-      <div id="compare-matches" aria-live="polite"></div>
-      <div id="comparison-card"></div>
+      <div id="lot-history-more"></div>
     </section>`);
 
   m.querySelector('#copy-pin').onclick = () => {
@@ -2807,76 +2902,74 @@ async function showStatsModal() {
       ? myGames.filter(g => (isMoon ? g.score <= 10 : g.coinsDelta > 0 || g.potPayout > 0))
       : myGames;
 
+    const slicedHistory = visibleHistory.slice(0, histVisibleCount);
     const histBox = m.querySelector('#personal-history-table');
     histBox.innerHTML = `<table>
       <thead><tr><th>#</th><th>Score</th><th>Mode</th><th>Coins</th><th>Date</th></tr></thead>
-      <tbody>${visibleHistory.map((g, idx) => {
+      <tbody>${slicedHistory.map((g, idx) => {
         const modeLabel = g.isMoonShot ? 'MOON' : (g.mode === 'daily' ? 'DAILY' : 'FREE');
         const deltaStr = g.coinsDelta ? `${g.coinsDelta > 0 ? '+' : ''}${g.coinsDelta}` : '0';
         const hasBoard = Boolean(g.boardSnapshot);
         return `<tr class="${hasBoard ? 'clickable-row' : ''}" ${hasBoard ? `data-hist-game="${escapeHTML(g.id)}" title="Tap to view hand"` : ''}><td>${idx + 1}</td><td><b>${g.score}</b>${hasBoard ? ' 👁️' : ''}</td><td>${modeLabel}</td><td>${deltaStr}</td><td>${escapeHTML(g.dateKey)}</td></tr>`;
       }).join('') || `<tr><td colspan="5">${winsOnly ? 'No winning rounds in this filter yet' : 'No completed games yet'}</td></tr>`}</tbody>
     </table>`;
+
     histBox.querySelectorAll('[data-hist-game]').forEach(tr => tr.onclick = () => {
       const found = allGames.find(g => String(g.id) === tr.getAttribute('data-hist-game'));
       if (found) viewHand(found);
     });
-  };
 
-  const ceilingCache = new Map();
-  const getGameCeilingAnalysis = g => {
-    if (!g?.boardSnapshot) return null;
-    if (ceilingCache.has(g.id)) return ceilingCache.get(g.id);
-    const snap = g.boardSnapshot;
-    const res = computeMaxGridCeiling(snap.grid, snap.crib, snap.cut, snap.autofill !== false);
-    if (!res) {
-      ceilingCache.set(g.id, null);
-      return null;
+    const moreWrap = m.querySelector('#personal-history-more');
+    const remaining = visibleHistory.length - slicedHistory.length;
+    if (remaining > 0) {
+      moreWrap.innerHTML = `<button class="btn small" id="btn-more-hist" style="width:100%; margin-top:6px;">Show 10 More Hands (Showing ${slicedHistory.length} of ${visibleHistory.length})</button>`;
+      moreWrap.querySelector('#btn-more-hist').onclick = () => {
+        histVisibleCount += 10;
+        renderPersonalStats();
+      };
+    } else {
+      moreWrap.innerHTML = '';
     }
-    const left = Math.max(0, res.maxScore - Number(g.score));
-    const entry = {
-      game: g,
-      maxScore: res.maxScore,
-      left,
-      efficiency: res.maxScore > 0 ? Math.min(100, (Number(g.score) / res.maxScore) * 100) : 100,
-      ceilingData: res,
-    };
-    ceilingCache.set(g.id, entry);
-    return entry;
   };
 
   const renderLeftOnTableStats = () => {
     const isMoon = activeDataset === 'moon';
-    const scopeLabel = `${isMoon ? 'Moon' : 'Standard'} · ${activeLimit === 'all' ? 'All-Time' : `Last ${activeLimit}`}`;
+    const myGames = getFilteredPersonalGames();
+    // Instant all-games summary via permanent localStorage cache
+    const allAnalyzed = analyzeGamesCeiling(myGames, Infinity);
+    const visibleAnalyzed = allAnalyzed.slice(0, lotVisibleCount);
+
+    const scopeLabel = `${isMoon ? 'Moon' : 'Standard'} · ${activeLimit === 'all' ? `All-Time (${allAnalyzed.length})` : `Last ${allAnalyzed.length}`}`;
     const badge = m.querySelector('#lot-scope-badge');
     if (badge) badge.textContent = scopeLabel;
 
-    const myGames = getFilteredPersonalGames();
-    const analyzed = myGames.map(getGameCeilingAnalysis).filter(Boolean);
     const body = m.querySelector('#lot-stats-body');
     const tbl = m.querySelector('#lot-history-table');
+    const moreLotWrap = m.querySelector('#lot-history-more');
 
-    if (!analyzed.length) {
+    if (!allAnalyzed.length) {
       body.innerHTML = '<p class="empty-note">Play a game to see your Points Left on Table analytics.</p>';
       tbl.innerHTML = '';
+      moreLotWrap.innerHTML = '';
       return;
     }
 
-    const leftArr = analyzed.map(a => a.left);
+    const leftArr = allAnalyzed.map(a => a.left);
     const avgLeft = leftArr.reduce((s, v) => s + v, 0) / leftArr.length;
     const perfectCount = leftArr.filter(v => v === 0).length;
-    const avgEff = analyzed.reduce((s, a) => s + a.efficiency, 0) / analyzed.length;
+    const perfectPct = ((perfectCount / allAnalyzed.length) * 100).toFixed(1);
+    const avgEff = allAnalyzed.reduce((s, a) => s + a.efficiency, 0) / allAnalyzed.length;
 
     const rowMissCounts = [0, 0, 0, 0];
-    for (const a of analyzed) {
-      for (const info of a.ceilingData.rowMistakeInfo) {
-        if (info.swappedCount > 0) rowMissCounts[info.row - 1]++;
+    for (const a of allAnalyzed) {
+      for (const rNum of a.mistakeRows) {
+        if (rNum >= 1 && rNum <= 4) rowMissCounts[rNum - 1]++;
       }
     }
     const maxRowMiss = Math.max(...rowMissCounts);
     const worstRowIdx = maxRowMiss > 0 ? rowMissCounts.indexOf(maxRowMiss) : -1;
     const worstRowText = worstRowIdx >= 0
-      ? `Row ${worstRowIdx + 1} (${Math.round((maxRowMiss / analyzed.length) * 100)}% of games)`
+      ? `Row ${worstRowIdx + 1} (${Math.round((maxRowMiss / allAnalyzed.length) * 100)}% of games)`
       : 'None yet!';
 
     body.innerHTML = `
@@ -2886,12 +2979,12 @@ async function showStatsModal() {
           <b style="color:#ff8fa3; font-size:15px;">${avgLeft.toFixed(1)} pts</b>
         </div>
         <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
-          <div style="font-size:10px; opacity:.75;">EFFICIENCY</div>
+          <div style="font-size:10px; opacity:.75;">PLAY EFFICIENCY</div>
           <b style="color:#7ee787; font-size:15px;">${avgEff.toFixed(1)}%</b>
         </div>
         <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
           <div style="font-size:10px; opacity:.75;">PERFECT BOARDS</div>
-          <b style="color:#fde047; font-size:15px;">${perfectCount}/${analyzed.length}</b>
+          <b style="color:#fde047; font-size:15px;">${perfectCount}/${allAnalyzed.length} (${perfectPct}%)</b>
         </div>
       </div>
       <div style="font-size:12px; padding:6px 8px; border-radius:8px; background:rgba(255,45,85,.12); border:1px solid rgba(255,77,109,.35); margin-bottom:6px;">
@@ -2900,9 +2993,9 @@ async function showStatsModal() {
 
     tbl.innerHTML = `<table>
       <thead><tr><th>#</th><th>You</th><th>Max</th><th>Left</th><th>Mistake Rows</th><th>Date</th></tr></thead>
-      <tbody>${analyzed.map((a, idx) => {
+      <tbody>${visibleAnalyzed.map((a, idx) => {
         const g = a.game;
-        const rowsMissed = a.ceilingData.rowMistakeInfo.filter(r => r.swappedCount > 0).map(r => `R${r.row}`).join(',') || '—';
+        const rowsMissed = a.mistakeRows.map(r => `R${r}`).join(',') || '—';
         const leftColor = a.left === 0 ? '#7ee787' : (a.left <= 4 ? '#fde047' : '#ff8fa3');
         return `<tr class="clickable-row" data-lot-game="${escapeHTML(g.id)}" title="Tap to inspect optimal vs actual board">
           <td>${idx + 1}</td>
@@ -2916,16 +3009,31 @@ async function showStatsModal() {
     </table>`;
 
     tbl.querySelectorAll('[data-lot-game]').forEach(tr => tr.onclick = () => {
-      const entry = analyzed.find(a => String(a.game.id) === tr.getAttribute('data-lot-game'));
+      const entry = visibleAnalyzed.find(a => String(a.game.id) === tr.getAttribute('data-lot-game'));
       if (entry) {
         const snap = entry.game.boardSnapshot;
-        showOptimalBoardModal(entry.ceilingData, snap.grid, snap.crib, snap.cut, Number(entry.game.score), snap.scores);
+        const fullCeiling = getFullCeilingDetail(entry.game);
+        if (fullCeiling) {
+          showOptimalBoardModal(fullCeiling, snap.grid, snap.crib, snap.cut, Number(entry.game.score), snap.scores);
+        }
       }
     });
+
+    if (allAnalyzed.length > visibleAnalyzed.length) {
+      moreLotWrap.innerHTML = `<button class="btn small" id="btn-more-lot" style="width:100%; margin-top:6px;">Show 10 More Games (Showing ${visibleAnalyzed.length} of ${allAnalyzed.length})</button>`;
+      moreLotWrap.querySelector('#btn-more-lot').onclick = () => {
+        lotVisibleCount += 10;
+        renderLeftOnTableStats();
+      };
+    } else {
+      moreLotWrap.innerHTML = '';
+    }
   };
 
   m.querySelectorAll('#dataset-tabs .tab-pill').forEach(btn => btn.onclick = () => {
     activeDataset = btn.dataset.ds;
+    histVisibleCount = 30;
+    lotVisibleCount = 30;
     m.querySelectorAll('#dataset-tabs .tab-pill').forEach(b => b.classList.toggle('active', b === btn));
     renderPersonalStats();
     renderLeftOnTableStats();
@@ -2933,6 +3041,8 @@ async function showStatsModal() {
 
   m.querySelectorAll('#limit-tabs .tab-pill').forEach(btn => btn.onclick = () => {
     activeLimit = btn.dataset.lim;
+    histVisibleCount = 30;
+    lotVisibleCount = 30;
     m.querySelectorAll('#limit-tabs .tab-pill').forEach(b => b.classList.toggle('active', b === btn));
     renderPersonalStats();
     renderLeftOnTableStats();
@@ -2940,6 +3050,7 @@ async function showStatsModal() {
 
   m.querySelector('#toggle-wins').onclick = () => {
     winsOnly = !winsOnly;
+    histVisibleCount = 30;
     m.querySelector('#toggle-wins').textContent = winsOnly ? 'Wins Only ★' : 'All Games';
     renderPersonalStats();
   };
@@ -2959,8 +3070,9 @@ async function showStatsModal() {
   renderPersonalStats();
   renderLeftOnTableStats();
 
-  // 1v1 History Sorting
+  // 1v1 History Sorting (capped at 30 + 10 more)
   let sort1v1Mode = 'newest';
+  let visible1v1Count = 30;
   const render1v1HistoryBoxes = () => {
     const boxWrap = m.querySelector('#history-1v1-boxes');
     if (!boxWrap) return;
@@ -2985,7 +3097,8 @@ async function showStatsModal() {
     else if (sort1v1Mode === 'highest') items.sort((a, b) => b.myTop3 - a.myTop3);
     else if (sort1v1Mode === 'lowest') items.sort((a, b) => a.myTop3 - b.myTop3);
 
-    boxWrap.innerHTML = items.map(({ c, rival, isSab, isMoon1v1, myTop3, theirTop3 }) => {
+    const shown = items.slice(0, visible1v1Count);
+    boxWrap.innerHTML = shown.map(({ c, rival, isSab, isMoon1v1, myTop3, theirTop3 }) => {
       const margin = Number(c.coins_won || 0);
       const won = c.winner_tag === profile.tag;
       const tie = c.winner_tag === 'TIE';
@@ -3002,194 +3115,270 @@ async function showStatsModal() {
         </div>
       </div>`;
     }).join('') || '<p class="empty-note">No completed 1v1 matches yet.</p>';
+
+    if (items.length > shown.length) {
+      const moreBtn = el(`<button class="btn small" style="width:100%; margin-top:4px;">Show 10 More Matches (${shown.length}/${items.length})</button>`);
+      moreBtn.onclick = () => { visible1v1Count += 10; render1v1HistoryBoxes(); };
+      boxWrap.appendChild(moreBtn);
+    }
   };
 
   m.querySelectorAll('#sort-1v1-tabs .tab-pill').forEach(btn => btn.onclick = () => {
     sort1v1Mode = btn.getAttribute('data-s1v1');
+    visible1v1Count = 30;
     m.querySelectorAll('#sort-1v1-tabs .tab-pill').forEach(b => b.classList.toggle('active', b === btn));
     render1v1HistoryBoxes();
   });
   render1v1HistoryBoxes();
+}
 
-  // Friends Circle & Head-to-Head Comparison
-  const search = m.querySelector('#tag-search');
-  const searchBtn = m.querySelector('#tag-search-btn');
-  const matches = m.querySelector('#compare-matches');
-  const comparison = m.querySelector('#comparison-card');
-  let selectedOpponent = null;
-  let opponentGames = [];
-  let moonCompare = false;
-  let compareLimit = 'all';
+async function showFriendsModal() {
+  await refreshCloudData();
+
   let friendsDs = 'standard';
   let friendsLim = 'all';
+  let selectedFriend = null;
+  let friendGames = [];
+  let friendHistLimit = 30;
+  let friendLotLimit = 30;
 
-  const loadComparison = async targetTag => {
-    const { data } = await supabase.from('games').select('*').eq('player_tag', targetTag).eq('is_moon_shot', moonCompare).order('created_at', { ascending: false });
-    selectedOpponent = targetTag;
-    opponentGames = (data ?? []).map(mapGame);
-    renderComparison();
-  };
+  const m = modal(`<h2>⭐ Friends &amp; Player Lookup</h2>
+    <section class="compare-search" style="margin-top:4px;">
+      <h3 style="margin:0 0 6px;">🔍 Look Up Any Player</h3>
+      <div class="compare-search-row">
+        <input type="search" id="f-search" placeholder="Player tag (ACE#1) or initials (ACE)" autocomplete="off">
+        <button class="btn" id="f-search-btn">Search</button>
+      </div>
+      <div id="f-matches" aria-live="polite" style="margin-top:6px;"></div>
+    </section>
 
-  const renderFriendsSection = () => {
-    const groupBox = m.querySelector('#friends-group-stats');
-    const pillsBox = m.querySelector('#boards-friend-pills');
-    const friendTags = getMyFriends();
-    const circleTags = new Set([profile.tag, ...friendTags]);
-    const isMoon = friendsDs === 'moon';
-
-    let pooled = allGames.filter(g => circleTags.has(g.playerTag) && g.isMoonShot === isMoon);
-    if (friendsLim !== 'all') pooled = pooled.slice(0, Number(friendsLim));
-    const scores = pooled.map(g => g.score);
-
-    if (!scores.length) {
-      groupBox.innerHTML = `<p style="font-size:12px; opacity:.8; margin:4px 0;">No ${isMoon ? 'Moon' : 'Standard'} games recorded for your Friends Circle yet.</p>`;
-    } else {
-      const high = Math.max(...scores);
-      const low = Math.min(...scores);
-      const avg = scores.reduce((a, b) => a + b, 0) / scores.length;
-      groupBox.innerHTML = `<div style="display:grid; grid-template-columns:repeat(4, 1fr); gap:6px; text-align:center; margin:6px 0;">
-        <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">GAMES</div><b>${scores.length}</b></div>
-        <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">AVERAGE</div><b style="color:#f3d27a;">${avg.toFixed(1)}</b></div>
-        <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">HIGH</div><b style="color:#7ee787;">${high}</b></div>
-        <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">LOW</div><b style="color:#ff8b8b;">${low}</b></div>
-      </div>`;
-    }
-
-    if (!friendTags.length) {
-      pillsBox.innerHTML = '<span style="font-size:12px; opacity:.75;">No friends added yet—add friends in the ⚔️ 1v1 Arena or search below.</span>';
-    } else {
-      pillsBox.innerHTML = friendTags.map(f => `<span class="friend-chip ${selectedOpponent === f ? 'active' : ''}" data-board-friend="${escapeHTML(f)}">⭐ ${escapeHTML(f)}</span>`).join('');
-      pillsBox.querySelectorAll('[data-board-friend]').forEach(btn => btn.onclick = async () => {
-        const fTag = btn.getAttribute('data-board-friend');
-        moonCompare = friendsDs === 'moon';
-        m.querySelector('#compare-moon').checked = moonCompare;
-        search.value = fTag;
-        await loadComparison(fTag);
-        renderFriendsSection();
-        comparison.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      });
-    }
-  };
-
-  m.querySelectorAll('#friends-ds-tabs .tab-pill').forEach(btn => btn.onclick = () => {
-    friendsDs = btn.dataset.fds;
-    m.querySelectorAll('#friends-ds-tabs .tab-pill').forEach(b => b.classList.toggle('active', b === btn));
-    renderFriendsSection();
-  });
-
-  m.querySelectorAll('#friends-lim-tabs .tab-pill').forEach(btn => btn.onclick = () => {
-    friendsLim = btn.dataset.flim;
-    m.querySelectorAll('#friends-lim-tabs .tab-pill').forEach(b => b.classList.toggle('active', b === btn));
-    renderFriendsSection();
-  });
-
-  const renderComparison = () => {
-    if (!selectedOpponent) { comparison.innerHTML = ''; return; }
-    const sliceByLimit = list => compareLimit === 'all' ? list : list.slice(0, Number(compareLimit));
-    const myFiltered = sliceByLimit(allGames.filter(g => g.playerTag === profile.tag && g.isMoonShot === moonCompare));
-    const theirFiltered = sliceByLimit(opponentGames);
-
-    const summarizeSimple = scores => {
-      const clean = scores.map(Number).filter(Number.isFinite);
-      if (!clean.length) return { n: 0, mean: null, high: null, low: null };
-      return { n: clean.length, mean: clean.reduce((a, b) => a + b, 0) / clean.length, high: Math.max(...clean), low: Math.min(...clean) };
-    };
-
-    const mine = summarizeSimple(myFiltered.map(g => g.score));
-    const theirs = summarizeSimple(theirFiltered.map(g => g.score));
-    const oppIsFriend = getMyFriends().includes(selectedOpponent);
-
-    comparison.innerHTML = `<div class="head-to-head">
-      <div class="head-to-head-title">
-        <h3>${moonCompare ? 'Shoot the Moon' : 'Standard Play'} · Head-to-Head</h3>
-        <div style="display:flex; gap:6px;">
-          <button class="btn small" id="toggle-comp-friend">${oppIsFriend ? '✕ Unfriend' : '+ Friend'}</button>
-          <button class="btn small" id="clear-comparison">Clear</button>
+    <section class="stats-summary-card" style="margin-top:8px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+        <h3 style="margin:0;">Friends Circle Averaged vs. You</h3>
+        <div class="pill-tabs sub" id="f-ds-tabs" style="margin:0;">
+          <button class="tab-pill active" data-fds="standard">Standard</button>
+          <button class="tab-pill" data-fds="moon">Moon</button>
         </div>
       </div>
-      <div class="pill-tabs sub" id="compare-limit-tabs" style="margin:6px 0 8px;">
-        <button class="tab-pill ${compareLimit === 'all' ? 'active' : ''}" data-clim="all">All-Time</button>
-        <button class="tab-pill ${compareLimit === '30' ? 'active' : ''}" data-clim="30">Last 30</button>
-        <button class="tab-pill ${compareLimit === '10' ? 'active' : ''}" data-clim="10">Last 10</button>
+      <div class="pill-tabs sub" id="f-lim-tabs" style="margin:6px 0;">
+        <button class="tab-pill active" data-flim="all">All-Time</button>
+        <button class="tab-pill" data-flim="100">Last 100</button>
+        <button class="tab-pill" data-flim="30">Last 30</button>
+        <button class="tab-pill" data-flim="10">Last 10</button>
       </div>
+      <div id="f-group-comparison"></div>
+      <div style="font-size:11px; opacity:.8; margin-top:8px;">Tap any saved friend below to view their individual stats &amp; Points Left on Table:</div>
+      <div class="friend-pill-row" id="f-pills"></div>
+    </section>
+
+    <div id="f-individual-panel"></div>`);
+
+  const summarize = scores => {
+    const clean = scores.map(Number).filter(Number.isFinite);
+    if (!clean.length) return { n: 0, mean: null, high: null, low: null };
+    return {
+      n: clean.length,
+      mean: clean.reduce((a, b) => a + b, 0) / clean.length,
+      high: Math.max(...clean),
+      low: Math.min(...clean),
+    };
+  };
+
+  const renderGroupAndPills = () => {
+    const isMoon = friendsDs === 'moon';
+    const friendTags = getMyFriends();
+    const sliceByLim = list => friendsLim === 'all' ? list : list.slice(0, Number(friendsLim));
+
+    const myStats = summarize(sliceByLim(allGames.filter(g => g.playerTag === profile.tag && g.isMoonShot === isMoon)).map(g => g.score));
+    const friendsPoolStats = summarize(sliceByLim(allGames.filter(g => friendTags.includes(g.playerTag) && g.isMoonShot === isMoon)).map(g => g.score));
+
+    m.querySelector('#f-group-comparison').innerHTML = `
       <table class="comparison-table">
-        <thead><tr><th>Stat</th><th>You<br>${escapeHTML(profile.tag)}</th><th>Opponent<br>${escapeHTML(selectedOpponent)}</th></tr></thead>
+        <thead><tr><th>Stat</th><th>You (${escapeHTML(profile.tag)})</th><th>Friends Pool (${friendTags.length})</th></tr></thead>
         <tbody>
-          <tr><th>Games</th><td>${mine.n}</td><td>${theirs.n}</td></tr>
-          <tr><th>Average</th><td>${mine.mean !== null ? mine.mean.toFixed(1) : '—'}</td><td>${theirs.mean !== null ? theirs.mean.toFixed(1) : '—'}</td></tr>
-          <tr><th>High</th><td>${mine.high ?? '—'}</td><td>${theirs.high ?? '—'}</td></tr>
-          <tr><th>Low</th><td>${mine.low ?? '—'}</td><td>${theirs.low ?? '—'}</td></tr>
+          <tr><th>Games</th><td>${myStats.n}</td><td>${friendsPoolStats.n}</td></tr>
+          <tr><th>Average</th><td><b>${myStats.mean !== null ? myStats.mean.toFixed(1) : '—'}</b></td><td><b>${friendsPoolStats.mean !== null ? friendsPoolStats.mean.toFixed(1) : '—'}</b></td></tr>
+          <tr><th>High</th><td>${myStats.high ?? '—'}</td><td>${friendsPoolStats.high ?? '—'}</td></tr>
+          <tr><th>Low</th><td>${myStats.low ?? '—'}</td><td>${friendsPoolStats.low ?? '—'}</td></tr>
         </tbody>
-      </table>
-      <div style="margin-top:8px;">
-        <div style="font-size:11px; font-weight:700; color:#f3d27a; margin-bottom:4px;">👁️ ${escapeHTML(selectedOpponent)}'s Recent Hands (Tap to View)</div>
-        <div class="history-scroll" style="max-height:140px;">
+      </table>`;
+
+    const pillsBox = m.querySelector('#f-pills');
+    if (!friendTags.length) {
+      pillsBox.innerHTML = '<span style="font-size:12px; opacity:.75;">No friends added yet—look someone up above to view their stats or add them!</span>';
+    } else {
+      pillsBox.innerHTML = friendTags.map(f => `<span class="friend-chip ${selectedFriend === f ? 'active' : ''}" data-ftag="${escapeHTML(f)}">⭐ ${escapeHTML(f)}</span>`).join('');
+      pillsBox.querySelectorAll('[data-ftag]').forEach(chip => chip.onclick = () => selectPlayer(chip.getAttribute('data-ftag')));
+    }
+  };
+
+  const renderIndividualPlayer = () => {
+    const panel = m.querySelector('#f-individual-panel');
+    if (!selectedFriend) { panel.innerHTML = ''; return; }
+
+    const isMoon = friendsDs === 'moon';
+    const sliceByLim = list => friendsLim === 'all' ? list : list.slice(0, Number(friendsLim));
+    const myGames = sliceByLim(allGames.filter(g => g.playerTag === profile.tag && g.isMoonShot === isMoon));
+    const theirGames = sliceByLim(friendGames.filter(g => g.isMoonShot === isMoon));
+
+    const mine = summarize(myGames.map(g => g.score));
+    const theirs = summarize(theirGames.map(g => g.score));
+    const isFriend = getMyFriends().includes(selectedFriend);
+
+    // Full scope summary via persistent cache + paginated table
+    const allAnalyzed = analyzeGamesCeiling(theirGames, Infinity);
+    const visibleAnalyzed = allAnalyzed.slice(0, friendLotLimit);
+    const avgLeft = allAnalyzed.length ? (allAnalyzed.reduce((s, a) => s + a.left, 0) / allAnalyzed.length).toFixed(1) : '—';
+    const avgEff = allAnalyzed.length ? (allAnalyzed.reduce((s, a) => s + a.efficiency, 0) / allAnalyzed.length).toFixed(1) + '%' : '—';
+    const perfects = allAnalyzed.filter(a => a.left === 0).length;
+    const perfectPct = allAnalyzed.length ? ` (${((perfects / allAnalyzed.length) * 100).toFixed(1)}%)` : '';
+
+    const visibleHands = theirGames.slice(0, friendHistLimit);
+
+    panel.innerHTML = `
+      <section class="stats-summary-card" style="margin-top:8px;">
+        <div class="head-to-head-title">
+          <h3 style="margin:0;">⚔️ You vs. ${escapeHTML(selectedFriend)} (${isMoon ? 'Moon' : 'Standard'})</h3>
+          <div style="display:flex; gap:6px;">
+            <button class="btn small ${isFriend ? '' : 'gold-btn'}" id="f-toggle-friend">${isFriend ? '✕ Unfriend' : '+ Add Friend'}</button>
+            <button class="btn small" id="f-close-ind">Close</button>
+          </div>
+        </div>
+        <table class="comparison-table" style="margin-top:6px;">
+          <thead><tr><th>Stat</th><th>You</th><th>${escapeHTML(selectedFriend)}</th></tr></thead>
+          <tbody>
+            <tr><th>Games</th><td>${mine.n}</td><td>${theirs.n}</td></tr>
+            <tr><th>Average</th><td>${mine.mean !== null ? mine.mean.toFixed(1) : '—'}</td><td>${theirs.mean !== null ? theirs.mean.toFixed(1) : '—'}</td></tr>
+            <tr><th>High</th><td>${mine.high ?? '—'}</td><td>${theirs.high ?? '—'}</td></tr>
+            <tr><th>Low</th><td>${mine.low ?? '—'}</td><td>${theirs.low ?? '—'}</td></tr>
+          </tbody>
+        </table>
+
+        <h4 style="margin:10px 0 4px; color:#f3d27a;">📊 ${escapeHTML(selectedFriend)}'s Points Left on Table (${allAnalyzed.length} Games)</h4>
+        <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:6px; text-align:center; margin-bottom:6px;">
+          <div style="padding:5px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">AVG LEFT</div><b style="color:#ff8fa3;">${avgLeft} pts</b></div>
+          <div style="padding:5px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">EFFICIENCY</div><b style="color:#7ee787;">${avgEff}</b></div>
+          <div style="padding:5px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">PERFECT</div><b style="color:#fde047;">${perfects}/${allAnalyzed.length}${perfectPct}</b></div>
+        </div>
+        <div class="history-scroll" style="max-height:150px;">
+          <table>
+            <thead><tr><th>#</th><th>Score</th><th>Max</th><th>Left</th><th>Mistake Rows</th><th>Date</th></tr></thead>
+            <tbody>${visibleAnalyzed.map((a, idx) => {
+              const rowsMissed = a.mistakeRows.map(r => `R${r}`).join(',') || '—';
+              return `<tr class="clickable-row" data-flot-idx="${idx}" title="Tap to inspect their optimal board">
+                <td>${idx + 1}</td><td><b>${a.game.score}</b></td><td>${a.maxScore}</td>
+                <td style="color:${a.left === 0 ? '#7ee787' : '#ff8fa3'}; font-weight:700;">${a.left === 0 ? '0 ★' : `−${a.left}`}</td>
+                <td style="font-size:11px;">${rowsMissed}</td><td>${escapeHTML(a.game.dateKey)}</td>
+              </tr>`;
+            }).join('') || '<tr><td colspan="6">No saved boards to analyze yet</td></tr>'}</tbody>
+          </table>
+        </div>
+        ${allAnalyzed.length > visibleAnalyzed.length ? `<button class="btn small" id="f-more-lot" style="margin-top:6px; width:100%;">Show 10 More Games (${visibleAnalyzed.length} of ${allAnalyzed.length})</button>` : ''}
+
+        <h4 style="margin:10px 0 4px; color:#f3d27a;">👁️ ${escapeHTML(selectedFriend)}'s Hand History (Showing ${visibleHands.length} of ${theirGames.length})</h4>
+        <div class="history-scroll" style="max-height:150px;">
           <table>
             <thead><tr><th>#</th><th>Score</th><th>Mode</th><th>Date</th></tr></thead>
-            <tbody>${theirFiltered.slice(0, 15).map((g, idx) => {
+            <tbody>${visibleHands.map((g, idx) => {
               const hasBoard = Boolean(g.boardSnapshot);
               const mLbl = g.isMoonShot ? 'MOON' : (g.mode === 'daily' ? 'DAILY' : 'FREE');
-              return `<tr class="${hasBoard ? 'clickable-row' : ''}" ${hasBoard ? `data-opp-game="${idx}"` : ''}>
+              return `<tr class="${hasBoard ? 'clickable-row' : ''}" ${hasBoard ? `data-fhand-idx="${idx}"` : ''}>
                 <td>${idx + 1}</td><td><b>${g.score}</b>${hasBoard ? ' 👁️' : ''}</td><td>${mLbl}</td><td>${escapeHTML(g.dateKey)}</td>
               </tr>`;
             }).join('') || '<tr><td colspan="4">No hands in this mode yet</td></tr>'}</tbody>
           </table>
         </div>
-      </div>
-    </div>`;
+        ${theirGames.length > visibleHands.length ? `<button class="btn small" id="f-more-hands" style="margin-top:6px; width:100%;">Show 10 More Hands (${visibleHands.length} of ${theirGames.length})</button>` : ''}
+      </section>`;
 
-    comparison.querySelectorAll('[data-opp-game]').forEach(tr => tr.onclick = () => {
-      const g = theirFiltered[Number(tr.getAttribute('data-opp-game'))];
+    panel.querySelectorAll('[data-flot-idx]').forEach(tr => tr.onclick = () => {
+      const entry = visibleAnalyzed[Number(tr.getAttribute('data-flot-idx'))];
+      if (entry) {
+        const snap = entry.game.boardSnapshot;
+        const fullCeiling = getFullCeilingDetail(entry.game);
+        if (fullCeiling) {
+          showOptimalBoardModal(fullCeiling, snap.grid, snap.crib, snap.cut, Number(entry.game.score), snap.scores);
+        }
+      }
+    });
+    panel.querySelectorAll('[data-fhand-idx]').forEach(tr => tr.onclick = () => {
+      const g = visibleHands[Number(tr.getAttribute('data-fhand-idx'))];
       if (g) viewHand(g);
     });
-    comparison.querySelectorAll('#compare-limit-tabs .tab-pill').forEach(btn => btn.onclick = () => {
-      compareLimit = btn.dataset.clim;
-      renderComparison();
-    });
-    comparison.querySelector('#toggle-comp-friend').onclick = async () => {
-      await toggleFriend(selectedOpponent);
-      renderComparison();
-      renderFriendsSection();
+    const moreLotBtn = panel.querySelector('#f-more-lot');
+    if (moreLotBtn) moreLotBtn.onclick = () => { friendLotLimit += 10; renderIndividualPlayer(); };
+    const moreHandsBtn = panel.querySelector('#f-more-hands');
+    if (moreHandsBtn) moreHandsBtn.onclick = () => { friendHistLimit += 10; renderIndividualPlayer(); };
+    panel.querySelector('#f-toggle-friend').onclick = async () => {
+      await toggleFriend(selectedFriend);
+      renderGroupAndPills();
+      renderIndividualPlayer();
     };
-    comparison.querySelector('#clear-comparison').onclick = () => {
-      selectedOpponent = null; opponentGames = []; comparison.innerHTML = ''; matches.innerHTML = ''; search.value = ''; renderFriendsSection();
+    panel.querySelector('#f-close-ind').onclick = () => {
+      selectedFriend = null; friendGames = []; renderGroupAndPills(); renderIndividualPlayer();
     };
   };
 
-  const lookupTags = async () => {
-    const term = search.value.replace(/\s+/g, '').toUpperCase();
-    if (!term) { matches.innerHTML = '<p class="error-text">Enter a Player Tag (e.g. ACE#1) or initials (e.g. ACE).</p>'; return; }
+  const selectPlayer = async tag => {
+    selectedFriend = tag.toUpperCase();
+    friendHistLimit = 30;
+    friendLotLimit = 30;
+    m.querySelector('#f-individual-panel').innerHTML = '<p class="empty-note">Loading player stats...</p>';
+    const { data } = await supabase.from('games').select('*').eq('player_tag', selectedFriend).order('created_at', { ascending: false });
+    friendGames = (data ?? []).map(mapGame);
+    renderGroupAndPills();
+    renderIndividualPlayer();
+  };
+
+  m.querySelectorAll('#f-ds-tabs .tab-pill').forEach(btn => btn.onclick = () => {
+    friendsDs = btn.dataset.fds;
+    friendHistLimit = 30;
+    friendLotLimit = 30;
+    m.querySelectorAll('#f-ds-tabs .tab-pill').forEach(b => b.classList.toggle('active', b === btn));
+    renderGroupAndPills();
+    renderIndividualPlayer();
+  });
+
+  m.querySelectorAll('#f-lim-tabs .tab-pill').forEach(btn => btn.onclick = () => {
+    friendsLim = btn.dataset.flim;
+    friendHistLimit = 30;
+    friendLotLimit = 30;
+    m.querySelectorAll('#f-lim-tabs .tab-pill').forEach(b => b.classList.toggle('active', b === btn));
+    renderGroupAndPills();
+    renderIndividualPlayer();
+  });
+
+  const searchInput = m.querySelector('#f-search');
+  const matchesBox = m.querySelector('#f-matches');
+  const doSearch = async () => {
+    const term = searchInput.value.replace(/\s+/g, '').toUpperCase();
+    if (!term) { matchesBox.innerHTML = '<p class="error-text">Enter a Player Tag (e.g. ACE#1) or initials (e.g. ACE).</p>'; return; }
+    matchesBox.innerHTML = '<p style="font-size:12px; opacity:.8;">Searching…</p>';
     const localMatches = profiles.filter(p => p.tag.toUpperCase().startsWith(term) || p.initials.toUpperCase() === term);
     const { data } = await supabase.from('profiles').select('tag, initials, tag_number').ilike('tag', `${term}%`).order('tag_number', { ascending: true }).limit(20);
     const merged = new Map();
     [...localMatches, ...(data ?? [])].forEach(p => { if (p?.tag) merged.set(String(p.tag).toUpperCase(), p); });
     const choices = [...merged.values()].filter(p => p.tag.toUpperCase() !== profile.tag);
 
-    if (!choices.length) { matches.innerHTML = '<p>No matching Player Tags found.</p>'; return; }
+    if (!choices.length) { matchesBox.innerHTML = '<p>No matching players found.</p>'; return; }
     if (choices.length === 1) {
-      search.value = choices[0].tag.toUpperCase();
-      matches.innerHTML = '';
-      await loadComparison(search.value);
-      renderFriendsSection();
+      matchesBox.innerHTML = '';
+      searchInput.value = choices[0].tag.toUpperCase();
+      await selectPlayer(choices[0].tag);
       return;
     }
-    matches.innerHTML = `<div class="tag-options">${choices.map(p => `<button type="button" class="btn small tag-option" data-tag="${escapeHTML(p.tag)}">${escapeHTML(p.tag)}</button>`).join('')}</div>`;
-    matches.querySelectorAll('[data-tag]').forEach(btn => btn.onclick = async () => {
-      search.value = btn.dataset.tag.toUpperCase();
-      matches.innerHTML = '';
-      await loadComparison(search.value);
-      renderFriendsSection();
+    matchesBox.innerHTML = `<div class="tag-options">${choices.map(p => `<button type="button" class="btn small tag-option" data-pick="${escapeHTML(p.tag)}">${escapeHTML(p.tag)}</button>`).join('')}</div>`;
+    matchesBox.querySelectorAll('[data-pick]').forEach(b => b.onclick = async () => {
+      matchesBox.innerHTML = '';
+      searchInput.value = b.getAttribute('data-pick');
+      await selectPlayer(b.getAttribute('data-pick'));
     });
   };
 
-  searchBtn.onclick = lookupTags;
-  search.addEventListener('keydown', e => { if (e.key === 'Enter') lookupTags(); });
-  m.querySelector('#compare-moon').onchange = async e => {
-    moonCompare = e.target.checked;
-    if (selectedOpponent) await loadComparison(selectedOpponent);
-  };
+  m.querySelector('#f-search-btn').onclick = doSearch;
+  searchInput.addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
 
-  renderFriendsSection();
+  renderGroupAndPills();
 }
 
 async function showLeaderboardsModal() {
@@ -4274,6 +4463,9 @@ async function boot() {
     save('cotd_game', null);
   }
   render();
+  if (profile) {
+    hydrateCeilingStoreInBackground(allGames.filter(g => g.playerTag === profile.tag));
+  }
   if (game?.cut && !game.done) revealCut();
   if (game?.done && !game.recordSaved) { game.finishing = false; finishGame(); }
   setInterval(refreshLivePot, 30000);
