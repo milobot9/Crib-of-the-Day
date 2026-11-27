@@ -1940,7 +1940,7 @@ async function finishGame() {
     coins_delta: delta,
     pot_payout: game.potPayout,
     date_key: todayKey(),
-    board_snapshot: { grid: game.grid, crib: game.crib, cut: game.cut, scores: game.scores },
+    board_snapshot: { grid: game.grid, crib: game.crib, cut: game.cut, scores: game.scores, autofill: Boolean(settings.autofill) },
   };const inserted = await supabase.from('games').insert(row).select('*').single();
   logSupabaseError('insert completed game', inserted.error);
   game.recordSaved = !inserted.error;
@@ -2074,140 +2074,184 @@ function openSabotageResumedDraft(ch) {
   render();
 }
 
-function computeMaxGridCeiling(gridCards, cribCards, cutCard) {
-  const valid = (gridCards || []).filter(Boolean);
-  if (valid.length < 16 || !cutCard) return null;
+const PERMS_4 = [
+  [0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3], [0, 2, 3, 1], [0, 3, 1, 2], [0, 3, 2, 1],
+  [1, 0, 2, 3], [1, 0, 3, 2], [1, 2, 0, 3], [1, 2, 3, 0], [1, 3, 0, 2], [1, 3, 2, 0],
+  [2, 0, 1, 3], [2, 0, 3, 1], [2, 1, 0, 3], [2, 1, 3, 0], [2, 3, 0, 1], [2, 3, 1, 0],
+  [3, 0, 1, 2], [3, 0, 2, 1], [3, 1, 0, 2], [3, 1, 2, 0], [3, 2, 0, 1], [3, 2, 1, 0],
+];
 
-  const cribPts = total(scoreHand(cribCards, cutCard, true)) + (cutCard.r === 11 ? 2 : 0);
+function computeMaxGridCeiling(gridCards, cribCards, cutCard, lockFirstRow = true) {
+  if (!Array.isArray(gridCards) || gridCards.length < 16 || gridCards.some(c => !c) || !cutCard) return null;
 
-  const handScores = new Map();
-  const keyOf = (a, b, c, d) => (1 << a) | (1 << b) | (1 << c) | (1 << d);
-  for (let a = 0; a < 13; a++) {
-    for (let b = a + 1; b < 14; b++) {
-      for (let c = b + 1; c < 15; c++) {
-        for (let d = c + 1; d < 16; d++) {
-          const pts = total(scoreHand([valid[a], valid[b], valid[c], valid[d]], cutCard, false));
-          handScores.set(keyOf(a, b, c, d), pts);
+  const cribPts = total(scoreHand(cribCards || [], cutCard, true)) + (cutCard.r === 11 ? 2 : 0);
+
+  const colScoreTable = new Uint8Array(256);
+  for (let c0 = 0; c0 < 4; c0++) {
+    const card0 = gridCards[c0];
+    for (let c1 = 0; c1 < 4; c1++) {
+      const card1 = gridCards[4 + c1];
+      for (let c2 = 0; c2 < 4; c2++) {
+        const card2 = gridCards[8 + c2];
+        for (let c3 = 0; c3 < 4; c3++) {
+          const card3 = gridCards[12 + c3];
+          const idx = (c0 << 6) | (c1 << 4) | (c2 << 2) | c3;
+          colScoreTable[idx] = total(scoreHand([card0, card1, card2, card3], cutCard, false));
         }
       }
     }
   }
 
   let bestColsScore = -1;
-  let bestGroups = [];
-  const currentGroups = [];
+  let bestOverlap = -1;
+  let bestP = [0, 0, 0, 0];
+  const p0Limit = lockFirstRow ? 1 : 24;
 
-  function search(usedMask, colsDone, acc) {
-    if (colsDone === 4) {
-      if (acc > bestColsScore) {
-        bestColsScore = acc;
-        bestGroups = currentGroups.map(g => [...g]);
-      }
-      return;
-    }
-    let first = 0;
-    while (usedMask & (1 << first)) first++;
-    for (let b = first + 1; b < 14; b++) {
-      if (usedMask & (1 << b)) continue;
-      for (let c = b + 1; c < 15; c++) {
-        if (usedMask & (1 << c)) continue;
-        for (let d = c + 1; d < 16; d++) {
-          if (usedMask & (1 << d)) continue;
-          const m = keyOf(first, b, c, d);
-          currentGroups.push([first, b, c, d]);
-          search(usedMask | m, colsDone + 1, acc + handScores.get(m));
-          currentGroups.pop();
+  for (let p0 = 0; p0 < p0Limit; p0++) {
+    const r0 = PERMS_4[p0];
+    const ov0 = (r0[0] === 0) + (r0[1] === 1) + (r0[2] === 2) + (r0[3] === 3);
+    for (let p1 = 0; p1 < 24; p1++) {
+      const r1 = PERMS_4[p1];
+      const ov1 = ov0 + (r1[0] === 0) + (r1[1] === 1) + (r1[2] === 2) + (r1[3] === 3);
+      for (let p2 = 0; p2 < 24; p2++) {
+        const r2 = PERMS_4[p2];
+        const ov2 = ov1 + (r2[0] === 0) + (r2[1] === 1) + (r2[2] === 2) + (r2[3] === 3);
+        const baseA = (r0[0] << 6) | (r1[0] << 4) | (r2[0] << 2);
+        const baseB = (r0[1] << 6) | (r1[1] << 4) | (r2[1] << 2);
+        const baseC = (r0[2] << 6) | (r1[2] << 4) | (r2[2] << 2);
+        const baseD = (r0[3] << 6) | (r1[3] << 4) | (r2[3] << 2);
+
+        for (let p3 = 0; p3 < 24; p3++) {
+          const r3 = PERMS_4[p3];
+          const sum = colScoreTable[baseA | r3[0]]
+                    + colScoreTable[baseB | r3[1]]
+                    + colScoreTable[baseC | r3[2]]
+                    + colScoreTable[baseD | r3[3]];
+
+          if (sum > bestColsScore) {
+            bestColsScore = sum;
+            bestOverlap = ov2 + (r3[0] === 0) + (r3[1] === 1) + (r3[2] === 2) + (r3[3] === 3);
+            bestP = [p0, p1, p2, p3];
+          } else if (sum === bestColsScore) {
+            const ov3 = ov2 + (r3[0] === 0) + (r3[1] === 1) + (r3[2] === 2) + (r3[3] === 3);
+            if (ov3 > bestOverlap) {
+              bestOverlap = ov3;
+              bestP = [p0, p1, p2, p3];
+            }
+          }
         }
       }
-    }
-  }
-  search(0, 0, 0);
-
-  // Align each optimal group to the original column (0..3) it shares the most cards with
-  const origCols = [0, 1, 2, 3].map(c => new Set([0, 1, 2, 3].map(r => r * 4 + c)));
-  const perms = [
-    [0, 1, 2, 3], [0, 1, 3, 2], [0, 2, 1, 3], [0, 2, 3, 1], [0, 3, 1, 2], [0, 3, 2, 1],
-    [1, 0, 2, 3], [1, 0, 3, 2], [1, 2, 0, 3], [1, 2, 3, 0], [1, 3, 0, 2], [1, 3, 2, 0],
-    [2, 0, 1, 3], [2, 0, 3, 1], [2, 1, 0, 3], [2, 1, 3, 0], [2, 3, 0, 1], [2, 3, 1, 0],
-    [3, 0, 1, 2], [3, 0, 2, 1], [3, 1, 0, 2], [3, 1, 2, 0], [3, 2, 0, 1], [3, 2, 1, 0],
-  ];
-  let bestPerm = perms[0];
-  let bestOverlap = -1;
-  for (const p of perms) {
-    let overlap = 0;
-    for (let c = 0; c < 4; c++) {
-      for (const idx of bestGroups[p[c]]) {
-        if (origCols[c].has(idx)) overlap++;
-      }
-    }
-    if (overlap > bestOverlap) {
-      bestOverlap = overlap;
-      bestPerm = p;
     }
   }
 
   const optimalGrid = Array(16).fill(null);
   const movedFlags = Array(16).fill(false);
-  const optimalColScores = [0, 0, 0, 0, cribPts];
+  const rowMistakeInfo = [];
 
-  for (let c = 0; c < 4; c++) {
-    const grp = bestGroups[bestPerm[c]];
-    // Keep cards that stayed in column c in their original row if possible
-    const sortedGrp = [...grp].sort((i1, i2) => {
-      const stay1 = (i1 % 4) === c ? 0 : 1;
-      const stay2 = (i2 % 4) === c ? 0 : 1;
-      return stay1 - stay2 || Math.floor(i1 / 4) - Math.floor(i2 / 4);
-    });
-    for (let r = 0; r < 4; r++) {
-      const srcIdx = sortedGrp[r];
-      optimalGrid[r * 4 + c] = valid[srcIdx];
-      movedFlags[r * 4 + c] = (srcIdx % 4) !== c;
+  const scoreGridCols = gArr => [0, 1, 2, 3].reduce(
+    (acc, c) => acc + total(scoreHand([0, 1, 2, 3].map(r => gArr[r * 4 + c]), cutCard, false)),
+    0
+  );
+
+  let workingGrid = [...gridCards];
+  let prevPts = scoreGridCols(workingGrid);
+
+  for (let r = 0; r < 4; r++) {
+    const perm = PERMS_4[bestP[r]];
+    let swappedCols = [];
+    for (let c = 0; c < 4; c++) {
+      const srcCol = perm[c];
+      optimalGrid[r * 4 + c] = gridCards[r * 4 + srcCol];
+      const moved = srcCol !== c;
+      movedFlags[r * 4 + c] = moved;
+      if (moved) swappedCols.push(c + 1);
+      workingGrid[r * 4 + c] = gridCards[r * 4 + srcCol];
     }
-    optimalColScores[c] = total(scoreHand([0, 1, 2, 3].map(r => optimalGrid[r * 4 + c]), cutCard, false));
+    const afterPts = scoreGridCols(workingGrid);
+    const rowGain = afterPts - prevPts;
+    prevPts = afterPts;
+    rowMistakeInfo.push({
+      row: r + 1,
+      swappedCount: swappedCols.length,
+      swappedCols,
+      ptsGain: rowGain,
+    });
   }
+
+  const optimalColScores = [0, 1, 2, 3].map(c =>
+    total(scoreHand([0, 1, 2, 3].map(r => optimalGrid[r * 4 + c]), cutCard, false))
+  );
+  optimalColScores.push(cribPts);
 
   return {
     maxScore: bestColsScore + cribPts,
     optimalGrid,
     movedFlags,
     optimalColScores,
+    rowMistakeInfo,
   };
 }
 
-function showOptimalBoardModal(ceilingData, actualGrid, cribCards, cutCard, actualTotal) {
+function showOptimalBoardModal(ceilingData, actualGrid, cribCards, cutCard, actualTotal, actualColScores = null) {
   if (!ceilingData) return;
-  const { maxScore, optimalGrid, movedFlags, optimalColScores } = ceilingData;
-  const diff = maxScore - actualTotal;
+  const { maxScore, optimalGrid, movedFlags, optimalColScores, rowMistakeInfo } = ceilingData;
+  const diff = Math.max(0, maxScore - actualTotal);
+  const baseColScores = actualColScores || (game?.scores ?? [0, 0, 0, 0, 0]);
+
+  const rowBreakdownHTML = (rowMistakeInfo || [])
+    .filter(info => info.swappedCount > 0)
+    .map(info => {
+      const colsLabel = `Cols ${info.swappedCols.join(' & ')}`;
+      const gainStr = info.ptsGain > 0 ? `+${info.ptsGain} pts` : (info.ptsGain < 0 ? `${info.ptsGain} pts (setup)` : 'setup for later rows');
+      return `<div style="display:flex; justify-content:space-between; padding:3px 0; border-bottom:1px solid rgba(255,255,255,.08);">
+        <span><b style="color:#ff6b81;">Row ${info.row}</b> (${colsLabel} swapped)</span>
+        <b style="color:#fde047;">${gainStr}</b>
+      </div>`;
+    }).join('') || '<div style="opacity:.8;">All playable rows were placed optimally!</div>';
 
   let cellsHTML = '';
   for (let r = 0; r < 4; r++) {
     for (let c = 0; c < 4; c++) {
       const idx = r * 4 + c;
       const card = optimalGrid[idx];
+      const origCard = actualGrid?.[idx];
       const moved = movedFlags[idx];
-      const highlight = moved
-        ? 'style="box-shadow: 0 0 0 2.5px #facc15, 0 0 12px rgba(250, 204, 21, 0.9); z-index: 2;"'
-        : 'style="opacity: 0.72;"';
-      cellsHTML += `<div class="cell">${card ? cardHTML(card).replace('<div class="card ', `<div ${highlight} class="card `) : ''}</div>`;
+
+      const cellStyle = moved
+        ? 'position:relative; border-radius:8px; box-shadow: 0 0 0 2.5px #ff2d55, 0 0 14px rgba(255, 45, 85, 0.95); z-index:2;'
+        : 'position:relative; opacity:0.75;';
+
+      let ghostOverlay = '';
+      if (moved && origCard) {
+        const isOrigRed = origCard.s === 1 || origCard.s === 2;
+        const ghostColor = isOrigRed ? 'rgba(220, 38, 38, 0.28)' : 'rgba(15, 23, 42, 0.25)';
+        ghostOverlay = `<div style="position:absolute; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none; z-index:3; font-size:19px; font-weight:900; letter-spacing:-0.5px; color:${ghostColor};">${formatCardText(origCard)}</div>`;
+      }
+
+      cellsHTML += `<div class="cell" style="${cellStyle}">${card ? cardHTML(card) : ''}${ghostOverlay}</div>`;
     }
-    const cribCard = cribCards[r];
-    cellsHTML += `<div class="cell crib" style="opacity:0.72;">${cribCard ? cardHTML(cribCard) : ''}</div>`;
+    const cribCard = (cribCards || [])[r];
+    cellsHTML += `<div class="cell crib" style="opacity:0.75;">${cribCard ? cardHTML(cribCard) : ''}</div>`;
   }
 
-  const m = modal(`<h3>Optimal Board: ${maxScore} pts <span style="font-size:13px; color:#fde047;">(+${diff} pts)</span></h3>
-    <p style="font-size:12px; opacity:.9; margin:4px 0 8px;">
-      Glowing gold cards (<span style="color:#fde047; font-weight:700;">■</span>) were placed in a different column to unlock the maximum score. Dimmed cards stayed in the same column.
+  const m = modal(`<h3>Legal Optimal Board: ${maxScore} pts <span style="font-size:13px; color:#ff6b81;">(${diff > 0 ? `−${diff} left` : 'Perfect!'})</span></h3>
+    <p style="font-size:12px; opacity:.92; margin:4px 0 8px;">
+      Glowing <span style="color:#ff4d6d; font-weight:800;">RED</span> slots show swapped cards (with Row 1 locked). The faded watermark in the center shows your original card.
     </p>
     <div class="tray cut" style="margin:0 auto 8px;"><div class="lbl">CUT CARD</div><div class="slot">${cardHTML(cutCard)}</div></div>
     <div class="grid">${cellsHTML}</div>
     <div class="scores" style="margin-top:6px;">
       ${['Hand 1', 'Hand 2', 'Hand 3', 'Hand 4', 'Crib'].map((lbl, i) => {
-        const yours = Number(game?.scores?.[i] ?? 0);
+        const yours = Number(baseColScores[i] ?? 0);
         const opt = optimalColScores[i];
         const delta = opt - yours;
-        const tag = delta > 0 ? `<span style="color:#4ade80; font-size:10px;"> (+${delta})</span>` : (delta < 0 ? `<span style="color:#f87171; font-size:10px;"> (${delta})</span>` : '');
+        const tag = delta > 0 ? `<span style="color:#4ade80; font-size:10px;"> (+${delta})</span>` : (delta < 0 ? `<span style="color:#ff6b81; font-size:10px;"> (${delta})</span>` : '');
         return `<div class="sc">${lbl}<b>${opt}</b>${tag}</div>`;
       }).join('')}
+    </div>
+    <div style="margin-top:10px; padding:8px 10px; border-radius:8px; background:rgba(255,45,85,.12); border:1px solid rgba(255,77,109,.45); font-size:12px;">
+      <div style="font-weight:800; color:#ff8fa3; margin-bottom:4px;">📍 Where Mistakes Happened (By Row)</div>
+      ${rowBreakdownHTML}
     </div>`);
   m.classList.add('hand-viewer-overlay');
 }
@@ -2411,7 +2455,7 @@ function showResult() {
     : 'Replay';
 
   const actualScore = Number(game.finalTotalScore ?? game.total);
-  const ceilingData = settings.showCeiling ? computeMaxGridCeiling(game.grid, game.crib, game.cut) : null;
+  const ceilingData = settings.showCeiling ? computeMaxGridCeiling(game.grid, game.crib, game.cut, Boolean(settings.autofill)) : null;
   const ceilingMax = ceilingData ? ceilingData.maxScore : null;
   const leftOnTable = ceilingMax !== null ? Math.max(0, ceilingMax - actualScore) : null;
   const ceilingHTML = leftOnTable !== null
@@ -2664,6 +2708,18 @@ ${(() => {
       </div>
       <div class="history-scroll" id="personal-history-table"></div>
     </section>
+    <section class="stats-summary-card" style="margin-top:8px;" id="left-on-table-card">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+        <h3 style="margin:0;">📊 Points Left on Table (Advanced)</h3>
+        <span style="font-size:11px; opacity:.8;" id="lot-scope-badge">Standard · All-Time</span>
+      </div>
+      <div id="lot-stats-body"></div>
+      <div class="history-header" style="margin-top:8px;">
+        <h4>Per-Game Efficiency (Tap to Inspect)</h4>
+        <span style="font-size:11px; opacity:.75;">Actual vs Optimal</span>
+      </div>
+      <div class="history-scroll" id="lot-history-table"></div>
+    </section>
     <section class="stats-summary-card" style="margin-top:8px;">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
         <h3 style="margin:0;">⭐ Friends Circle &amp; Group Stats</h3>
@@ -2755,12 +2811,14 @@ ${(() => {
     activeDataset = btn.dataset.ds;
     m.querySelectorAll('#dataset-tabs .tab-pill').forEach(b => b.classList.toggle('active', b === btn));
     renderPersonalStats();
+    renderLeftOnTableStats();
   });
 
   m.querySelectorAll('#limit-tabs .tab-pill').forEach(btn => btn.onclick = () => {
     activeLimit = btn.dataset.lim;
     m.querySelectorAll('#limit-tabs .tab-pill').forEach(b => b.classList.toggle('active', b === btn));
     renderPersonalStats();
+    renderLeftOnTableStats();
   });
 
   m.querySelector('#toggle-wins').onclick = () => {
@@ -2781,7 +2839,149 @@ ${(() => {
     m.querySelector('#pout').textContent = `Z=${z.toFixed(2)} · P(≥X)=${(100 * (1 - phi(z))).toFixed(1)}% · P(≤X)=${(100 * phi(z)).toFixed(1)}%`;
   };
 
- renderPersonalStats();
+ const ceilingCache = new Map();
+  const getGameCeilingAnalysis = g => {
+    if (!g?.boardSnapshot) return null;
+    if (ceilingCache.has(g.id)) return ceilingCache.get(g.id);
+    const snap = g.boardSnapshot;
+    const res = computeMaxGridCeiling(snap.grid, snap.crib, snap.cut, snap.autofill !== false);
+    if (!res) {
+      ceilingCache.set(g.id, null);
+      return null;
+    }
+    const left = Math.max(0, res.maxScore - Number(g.score));
+    const entry = {
+      game: g,
+      maxScore: res.maxScore,
+      left,
+      efficiency: res.maxScore > 0 ? Math.min(100, (Number(g.score) / res.maxScore) * 100) : 100,
+      ceilingData: res,
+    };
+    ceilingCache.set(g.id, entry);
+    return entry;
+  };
+
+  const renderLeftOnTableHistogram = leftValues => {
+    if (!leftValues.length) return '<p class="empty-note">No saved board snapshots in this filter yet.</p>';
+    const bins = [];
+    for (let start = 0; start < 24; start += 2) {
+      bins.push({
+        label: start % 4 === 0 ? String(start) : '',
+        range: `${start}–${start + 1}`,
+        min: start,
+        max: start + 1,
+      });
+    }
+    bins.push({ label: '24+', range: '24+', min: 24, max: 999 });
+    const counts = bins.map(b => leftValues.filter(v => v >= b.min && v <= b.max).length);
+    const maxCount = Math.max(1, ...counts);
+    const midTick = Math.ceil(maxCount / 2);
+
+    return `<div class="hist-box">
+      <div class="hist-title">Points Left on Table Distribution (Lower = Better)</div>
+      <div class="hist-wrap">
+        <div class="hist-yaxis">
+          <span>${maxCount}</span>
+          <span>${midTick !== maxCount && midTick > 0 ? midTick : ''}</span>
+          <span>0</span>
+        </div>
+        <div class="hist-bars hist-2pt">
+          ${bins.map((b, i) => {
+            const pct = Math.round((counts[i] / maxCount) * 100);
+            const tip = `${b.range} pts left: ${counts[i]} ${counts[i] === 1 ? 'game' : 'games'}`;
+            return `<div class="hist-col" title="${tip}">
+              <div class="hist-count">${counts[i] || ''}</div>
+              <div class="hist-track"><div class="hist-fill" style="height:${pct}%; background:linear-gradient(180deg, #ff6b81, #be123c);"></div></div>
+              <div class="hist-xlabel">${b.label}</div>
+            </div>`;
+          }).join('')}
+        </div>
+      </div>
+    </div>`;
+  };
+
+  const renderLeftOnTableStats = () => {
+    const isMoon = activeDataset === 'moon';
+    const scopeLabel = `${isMoon ? 'Moon' : 'Standard'} · ${activeLimit === 'all' ? 'All-Time' : `Last ${activeLimit}`}`;
+    const badge = m.querySelector('#lot-scope-badge');
+    if (badge) badge.textContent = scopeLabel;
+
+    const myGames = getFilteredPersonalGames();
+    const analyzed = myGames.map(getGameCeilingAnalysis).filter(Boolean);
+    const body = m.querySelector('#lot-stats-body');
+    const tbl = m.querySelector('#lot-history-table');
+
+    if (!analyzed.length) {
+      body.innerHTML = '<p class="empty-note">Play a game to see your Points Left on Table analytics.</p>';
+      tbl.innerHTML = '';
+      return;
+    }
+
+    const leftArr = analyzed.map(a => a.left);
+    const avgLeft = leftArr.reduce((s, v) => s + v, 0) / leftArr.length;
+    const perfectCount = leftArr.filter(v => v === 0).length;
+    const avgEff = analyzed.reduce((s, a) => s + a.efficiency, 0) / analyzed.length;
+
+    const rowMissCounts = [0, 0, 0, 0];
+    for (const a of analyzed) {
+      for (const info of a.ceilingData.rowMistakeInfo) {
+        if (info.swappedCount > 0) rowMissCounts[info.row - 1]++;
+      }
+    }
+    const maxRowMiss = Math.max(...rowMissCounts);
+    const worstRowIdx = maxRowMiss > 0 ? rowMissCounts.indexOf(maxRowMiss) : -1;
+    const worstRowText = worstRowIdx >= 0
+      ? `Row ${worstRowIdx + 1} (${Math.round((maxRowMiss / analyzed.length) * 100)}% of games)`
+      : 'None yet!';
+
+    body.innerHTML = `
+      <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:6px; text-align:center; margin:6px 0;">
+        <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
+          <div style="font-size:10px; opacity:.75;">AVG LEFT</div>
+          <b style="color:#ff8fa3; font-size:15px;">${avgLeft.toFixed(1)} pts</b>
+        </div>
+        <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
+          <div style="font-size:10px; opacity:.75;">EFFICIENCY</div>
+          <b style="color:#7ee787; font-size:15px;">${avgEff.toFixed(1)}%</b>
+        </div>
+        <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
+          <div style="font-size:10px; opacity:.75;">PERFECT BOARDS</div>
+          <b style="color:#fde047; font-size:15px;">${perfectCount}/${analyzed.length}</b>
+        </div>
+      </div>
+      <div style="font-size:12px; padding:6px 8px; border-radius:8px; background:rgba(255,45,85,.12); border:1px solid rgba(255,77,109,.35); margin-bottom:6px;">
+        📍 <b>Most Common Mistake Placement:</b> <span style="color:#ff8fa3; font-weight:700;">${worstRowText}</span>
+      </div>
+      ${renderLeftOnTableHistogram(leftArr)}`;
+
+    tbl.innerHTML = `<table>
+      <thead><tr><th>#</th><th>You</th><th>Max</th><th>Left</th><th>Mistake Rows</th><th>Date</th></tr></thead>
+      <tbody>${analyzed.map((a, idx) => {
+        const g = a.game;
+        const rowsMissed = a.ceilingData.rowMistakeInfo.filter(r => r.swappedCount > 0).map(r => `R${r.row}`).join(',') || '—';
+        const leftColor = a.left === 0 ? '#7ee787' : (a.left <= 4 ? '#fde047' : '#ff8fa3');
+        return `<tr class="clickable-row" data-lot-game="${escapeHTML(g.id)}" title="Tap to inspect optimal vs actual board">
+          <td>${idx + 1}</td>
+          <td><b>${g.score}</b></td>
+          <td>${a.maxScore}</td>
+          <td style="color:${leftColor}; font-weight:800;">${a.left === 0 ? '0 ★' : `−${a.left}`}</td>
+          <td style="font-size:11px;">${rowsMissed}</td>
+          <td>${escapeHTML(g.dateKey)}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table>`;
+
+    tbl.querySelectorAll('[data-lot-game]').forEach(tr => tr.onclick = () => {
+      const entry = analyzed.find(a => String(a.game.id) === tr.getAttribute('data-lot-game'));
+      if (entry) {
+        const snap = entry.game.boardSnapshot;
+        showOptimalBoardModal(entry.ceilingData, snap.grid, snap.crib, snap.cut, Number(entry.game.score), snap.scores);
+      }
+    });
+  };
+
+  renderPersonalStats();
+  renderLeftOnTableStats();
 
   let friendsDs = 'standard';
   let friendsLim = 'all';
@@ -3029,11 +3229,28 @@ ${(() => {
     const cell = (value, leads) => `<td>${leads ? '<span class="leader-tag">LEADS</span><br>' : ''}${leads ? '<b>' : ''}${value}${leads ? '</b>' : ''}</td>`;
     const row = (label, yVal, oVal, yLeads, oLeads) => `<tr><th>${label}</th>${cell(yVal, yLeads)}${cell(oVal, oLeads)}</tr>`;
 
+    const summarizeEfficiency = gamesList => {
+      const items = gamesList.map(getGameCeilingAnalysis).filter(Boolean);
+      if (!items.length) return { avgLeft: null, avgEff: null };
+      return {
+        avgLeft: items.reduce((s, x) => s + x.left, 0) / items.length,
+        avgEff: items.reduce((s, x) => s + x.efficiency, 0) / items.length,
+      };
+    };
+
+    const myEff = summarizeEfficiency(myFiltered);
+    const theirEff = summarizeEfficiency(theirFiltered);
+    const hasBothEff = myEff.avgLeft !== null && theirEff.avgLeft !== null;
+    const leftLeads = !hasBothEff ? [false, false] : compareLow(myEff.avgLeft, theirEff.avgLeft);
+    const effLeads = !hasBothEff ? [false, false] : compareHigh(myEff.avgEff, theirEff.avgEff);
+
     const rows = [
       row('Games Counted', mine.n, theirs.n, false, false),
       row('Average Score', mine.mean !== null ? mine.mean.toFixed(1) : '—', theirs.mean !== null ? theirs.mean.toFixed(1) : '—', meanLeads[0], meanLeads[1]),
       row('Highest Score', fmtHigh(mine.high), fmtHigh(theirs.high), highLeads[0], highLeads[1]),
       row('Lowest Score', mine.low ?? '—', theirs.low ?? '—', lowLeads[0], lowLeads[1]),
+      row('Avg Left on Table', myEff.avgLeft !== null ? `${myEff.avgLeft.toFixed(1)} pts` : '—', theirEff.avgLeft !== null ? `${theirEff.avgLeft.toFixed(1)} pts` : '—', leftLeads[0], leftLeads[1]),
+      row('Board Efficiency', myEff.avgEff !== null ? `${myEff.avgEff.toFixed(1)}%` : '—', theirEff.avgEff !== null ? `${theirEff.avgEff.toFixed(1)}%` : '—', effLeads[0], effLeads[1]),
     ].join('');
 
     const scope1v1 = compareLimit === '10' ? 'Last 10' : 'All-Time';
