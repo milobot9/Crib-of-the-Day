@@ -1959,6 +1959,7 @@ async function finishGame() {
   if (delta) await changeCoins(delta);
 
   const ceilingSnap = computeMaxGridCeiling(game.grid, game.crib, game.cut, Boolean(settings.autofill));
+  const floorSnap = game.moon ? computeMinGridFloor(game.grid, game.crib, game.cut, Boolean(settings.autofill)) : null;
   const row = {
     player_tag: profile.tag,
     mode: game.moon ? 'moon' : game.mode,
@@ -1975,6 +1976,8 @@ async function finishGame() {
       autofill: Boolean(settings.autofill),
       maxScore: ceilingSnap ? ceilingSnap.maxScore : null,
       mistakeRows: ceilingSnap ? ceilingSnap.rowMistakeInfo.filter(r => r.swappedCount > 0).map(r => r.row) : [],
+      minScore: floorSnap ? floorSnap.minScore : null,
+      minMistakeRows: floorSnap ? floorSnap.rowMistakeInfo.filter(r => r.swappedCount > 0).map(r => r.row) : [],
     },
   };
   const inserted = await supabase.from('games').insert(row).select('*').single();
@@ -2228,68 +2231,214 @@ function computeMaxGridCeiling(gridCards, cribCards, cutCard, lockFirstRow = tru
   };
 }
 
-function showOptimalBoardModal(ceilingData, actualGrid, cribCards, cutCard, actualTotal, actualColScores = null) {
-  if (!ceilingData) return;
-  const { maxScore, optimalGrid, movedFlags, optimalColScores, rowMistakeInfo } = ceilingData;
-  const diff = Math.max(0, maxScore - actualTotal);
-  const baseColScores = actualColScores || (game?.scores ?? [0, 0, 0, 0, 0]);
+function computeMinGridFloor(gridCards, cribCards, cutCard, lockFirstRow = true) {
+  if (!Array.isArray(gridCards) || gridCards.length < 16 || gridCards.some(c => !c) || !cutCard) return null;
 
-  const rowBreakdownHTML = (rowMistakeInfo || [])
-    .filter(info => info.swappedCount > 0)
-    .map(info => {
-      const colsLabel = `Cols ${info.swappedCols.join(' & ')}`;
-      const gainStr = info.ptsGain > 0 ? `+${info.ptsGain} pts` : (info.ptsGain < 0 ? `${info.ptsGain} pts (setup)` : 'setup for later rows');
-      return `<div style="display:flex; justify-content:space-between; padding:3px 0; border-bottom:1px solid rgba(255,255,255,.08);">
-        <span><b style="color:#ff6b81;">Row ${info.row}</b> (${colsLabel} swapped)</span>
-        <b style="color:#fde047;">${gainStr}</b>
-      </div>`;
-    }).join('') || '<div style="opacity:.8;">All playable rows were placed optimally!</div>';
+  const cribPts = total(scoreHand(cribCards || [], cutCard, true)) + (cutCard.r === 11 ? 2 : 0);
 
-  let cellsHTML = '';
-  for (let r = 0; r < 4; r++) {
-    for (let c = 0; c < 4; c++) {
-      const idx = r * 4 + c;
-      const card = optimalGrid[idx];
-      const origCard = actualGrid?.[idx];
-      const moved = movedFlags[idx];
-
-      const cellStyle = moved
-        ? 'position:relative; border-radius:8px; box-shadow: 0 0 0 2.5px #ff2d55, 0 0 14px rgba(255, 45, 85, 0.95); z-index:2;'
-        : 'position:relative; opacity:0.75;';
-
-      let ghostOverlay = '';
-      if (moved && origCard) {
-        const isOrigRed = origCard.s === 1 || origCard.s === 2;
-        const ghostColor = isOrigRed ? 'rgba(220, 38, 38, 0.28)' : 'rgba(15, 23, 42, 0.25)';
-        ghostOverlay = `<div style="position:absolute; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none; z-index:3; font-size:19px; font-weight:900; letter-spacing:-0.5px; color:${ghostColor};">${formatCardText(origCard)}</div>`;
+  const colScoreTable = new Uint8Array(256);
+  for (let c0 = 0; c0 < 4; c0++) {
+    const card0 = gridCards[c0];
+    for (let c1 = 0; c1 < 4; c1++) {
+      const card1 = gridCards[4 + c1];
+      for (let c2 = 0; c2 < 4; c2++) {
+        const card2 = gridCards[8 + c2];
+        for (let c3 = 0; c3 < 4; c3++) {
+          const card3 = gridCards[12 + c3];
+          const idx = (c0 << 6) | (c1 << 4) | (c2 << 2) | c3;
+          colScoreTable[idx] = total(scoreHand([card0, card1, card2, card3], cutCard, false));
+        }
       }
-
-      cellsHTML += `<div class="cell" style="${cellStyle}">${card ? cardHTML(card) : ''}${ghostOverlay}</div>`;
     }
-    const cribCard = (cribCards || [])[r];
-    cellsHTML += `<div class="cell crib" style="opacity:0.75;">${cribCard ? cardHTML(cribCard) : ''}</div>`;
   }
 
-  const m = modal(`<h3>Legal Optimal Board: ${maxScore} pts <span style="font-size:13px; color:#ff6b81;">(${diff > 0 ? `−${diff} left` : 'Perfect!'})</span></h3>
-    <p style="font-size:12px; opacity:.92; margin:4px 0 8px;">
-      Glowing <span style="color:#ff4d6d; font-weight:800;">RED</span> slots show swapped cards (with Row 1 locked). The faded watermark in the center shows your original card.
-    </p>
-    <div class="tray cut" style="margin:0 auto 8px;"><div class="lbl">CUT CARD</div><div class="slot">${cardHTML(cutCard)}</div></div>
-    <div class="grid">${cellsHTML}</div>
-    <div class="scores" style="margin-top:6px;">
-      ${['Hand 1', 'Hand 2', 'Hand 3', 'Hand 4', 'Crib'].map((lbl, i) => {
-        const yours = Number(baseColScores[i] ?? 0);
-        const opt = optimalColScores[i];
-        const delta = opt - yours;
-        const tag = delta > 0 ? `<span style="color:#4ade80; font-size:10px;"> (+${delta})</span>` : (delta < 0 ? `<span style="color:#ff6b81; font-size:10px;"> (${delta})</span>` : '');
-        return `<div class="sc">${lbl}<b>${opt}</b>${tag}</div>`;
-      }).join('')}
-    </div>
-    <div style="margin-top:10px; padding:8px 10px; border-radius:8px; background:rgba(255,45,85,.12); border:1px solid rgba(255,77,109,.45); font-size:12px;">
-      <div style="font-weight:800; color:#ff8fa3; margin-bottom:4px;">📍 Where Mistakes Happened (By Row)</div>
-      ${rowBreakdownHTML}
-    </div>`);
+  let bestColsScore = Infinity;
+  let bestOverlap = -1;
+  let bestP = [0, 0, 0, 0];
+  const p0Limit = lockFirstRow ? 1 : 24;
+
+  for (let p0 = 0; p0 < p0Limit; p0++) {
+    const r0 = PERMS_4[p0];
+    const ov0 = (r0[0] === 0) + (r0[1] === 1) + (r0[2] === 2) + (r0[3] === 3);
+    for (let p1 = 0; p1 < 24; p1++) {
+      const r1 = PERMS_4[p1];
+      const ov1 = ov0 + (r1[0] === 0) + (r1[1] === 1) + (r1[2] === 2) + (r1[3] === 3);
+      for (let p2 = 0; p2 < 24; p2++) {
+        const r2 = PERMS_4[p2];
+        const ov2 = ov1 + (r2[0] === 0) + (r2[1] === 1) + (r2[2] === 2) + (r2[3] === 3);
+        const baseA = (r0[0] << 6) | (r1[0] << 4) | (r2[0] << 2);
+        const baseB = (r0[1] << 6) | (r1[1] << 4) | (r2[1] << 2);
+        const baseC = (r0[2] << 6) | (r1[2] << 4) | (r2[2] << 2);
+        const baseD = (r0[3] << 6) | (r1[3] << 4) | (r2[3] << 2);
+
+        for (let p3 = 0; p3 < 24; p3++) {
+          const r3 = PERMS_4[p3];
+          const sum = colScoreTable[baseA | r3[0]]
+                    + colScoreTable[baseB | r3[1]]
+                    + colScoreTable[baseC | r3[2]]
+                    + colScoreTable[baseD | r3[3]];
+
+          if (sum < bestColsScore) {
+            bestColsScore = sum;
+            bestOverlap = ov2 + (r3[0] === 0) + (r3[1] === 1) + (r3[2] === 2) + (r3[3] === 3);
+            bestP = [p0, p1, p2, p3];
+          } else if (sum === bestColsScore) {
+            const ov3 = ov2 + (r3[0] === 0) + (r3[1] === 1) + (r3[2] === 2) + (r3[3] === 3);
+            if (ov3 > bestOverlap) {
+              bestOverlap = ov3;
+              bestP = [p0, p1, p2, p3];
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const optimalGrid = Array(16).fill(null);
+  const movedFlags = Array(16).fill(false);
+  const rowMistakeInfo = [];
+
+  const scoreGridCols = gArr => [0, 1, 2, 3].reduce(
+    (acc, c) => acc + total(scoreHand([0, 1, 2, 3].map(r => gArr[r * 4 + c]), cutCard, false)),
+    0
+  );
+
+  let workingGrid = [...gridCards];
+  let prevPts = scoreGridCols(workingGrid);
+
+  for (let r = 0; r < 4; r++) {
+    const perm = PERMS_4[bestP[r]];
+    let swappedCols = [];
+    for (let c = 0; c < 4; c++) {
+      const srcCol = perm[c];
+      optimalGrid[r * 4 + c] = gridCards[r * 4 + srcCol];
+      const moved = srcCol !== c;
+      movedFlags[r * 4 + c] = moved;
+      if (moved) swappedCols.push(c + 1);
+      workingGrid[r * 4 + c] = gridCards[r * 4 + srcCol];
+    }
+    const afterPts = scoreGridCols(workingGrid);
+    const rowDelta = afterPts - prevPts;
+    prevPts = afterPts;
+    rowMistakeInfo.push({
+      row: r + 1,
+      swappedCount: swappedCols.length,
+      swappedCols,
+      ptsGain: rowDelta,
+    });
+  }
+
+  const optimalColScores = [0, 1, 2, 3].map(c =>
+    total(scoreHand([0, 1, 2, 3].map(r => optimalGrid[r * 4 + c]), cutCard, false))
+  );
+  optimalColScores.push(cribPts);
+
+  return {
+    minScore: bestColsScore + cribPts,
+    optimalGrid,
+    movedFlags,
+    optimalColScores,
+    rowMistakeInfo,
+  };
+}
+
+function showOptimalBoardModal(ceilingData, actualGrid, cribCards, cutCard, actualTotal, actualColScores = null, floorData = null, initialView = 'max') {
+  if (!ceilingData && !floorData) return;
+  const baseColScores = actualColScores || (game?.scores ?? [0, 0, 0, 0, 0]);
+  let activeMode = (initialView === 'min' && floorData) ? 'min' : 'max';
+
+  const m = modal(`<div id="opt-modal-inner"></div>`);
   m.classList.add('hand-viewer-overlay');
+
+  const renderOptModal = () => {
+    const isMin = activeMode === 'min' && Boolean(floorData);
+    const data = isMin ? floorData : ceilingData;
+    const targetScore = isMin ? data.minScore : data.maxScore;
+    const { optimalGrid, movedFlags, optimalColScores, rowMistakeInfo } = data;
+    const diff = isMin ? Math.max(0, actualTotal - targetScore) : Math.max(0, targetScore - actualTotal);
+
+    const toggleTabs = (ceilingData && floorData)
+      ? `<div class="pill-tabs sub" style="margin:0 0 8px;">
+          <button type="button" class="tab-pill ${isMin ? 'active' : ''}" data-opt-view="min">🌙 Lowest Moon (${floorData.minScore} pts)</button>
+          <button type="button" class="tab-pill ${!isMin ? 'active' : ''}" data-opt-view="max">🏆 Highest Max (${ceilingData.maxScore} pts)</button>
+        </div>`
+      : '';
+
+    const rowBreakdownHTML = (rowMistakeInfo || [])
+      .filter(info => info.swappedCount > 0)
+      .map(info => {
+        const colsLabel = `Cols ${info.swappedCols.join(' & ')}`;
+        const deltaStr = isMin
+          ? (info.ptsGain < 0 ? `${info.ptsGain} pts` : (info.ptsGain > 0 ? `+${info.ptsGain} pts (setup)` : 'setup for later rows'))
+          : (info.ptsGain > 0 ? `+${info.ptsGain} pts` : (info.ptsGain < 0 ? `${info.ptsGain} pts (setup)` : 'setup for later rows'));
+        return `<div style="display:flex; justify-content:space-between; padding:3px 0; border-bottom:1px solid rgba(255,255,255,.08);">
+          <span><b style="color:#ff6b81;">Row ${info.row}</b> (${colsLabel} swapped)</span>
+          <b style="color:#fde047;">${deltaStr}</b>
+        </div>`;
+      }).join('') || '<div style="opacity:.8;">All playable rows were placed optimally!</div>';
+
+    let cellsHTML = '';
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        const idx = r * 4 + c;
+        const card = optimalGrid[idx];
+        const origCard = actualGrid?.[idx];
+        const moved = movedFlags[idx];
+
+        const cellStyle = moved
+          ? 'position:relative; border-radius:8px; box-shadow: 0 0 0 2.5px #ff2d55, 0 0 14px rgba(255, 45, 85, 0.95); z-index:2;'
+          : 'position:relative; opacity:0.75;';
+
+        let ghostOverlay = '';
+        if (moved && origCard) {
+          const isOrigRed = origCard.s === 1 || origCard.s === 2;
+          const ghostColor = isOrigRed ? 'rgba(220, 38, 38, 0.28)' : 'rgba(15, 23, 42, 0.25)';
+          ghostOverlay = `<div style="position:absolute; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none; z-index:3; font-size:19px; font-weight:900; letter-spacing:-0.5px; color:${ghostColor};">${formatCardText(origCard)}</div>`;
+        }
+
+        cellsHTML += `<div class="cell" style="${cellStyle}">${card ? cardHTML(card) : ''}${ghostOverlay}</div>`;
+      }
+      const cribCard = (cribCards || [])[r];
+      cellsHTML += `<div class="cell crib" style="opacity:0.75;">${cribCard ? cardHTML(cribCard) : ''}</div>`;
+    }
+
+    const titleLabel = isMin ? 'Lowest Possible Moon Board' : 'Highest Possible Max Board';
+    const badgeText = diff > 0
+      ? (isMin ? `+${diff} unneeded pts` : `−${diff} left`)
+      : 'Perfect!';
+
+    m.querySelector('#opt-modal-inner').innerHTML = `
+      ${toggleTabs}
+      <h3>${titleLabel}: ${targetScore} pts <span style="font-size:13px; color:#ff6b81;">(${badgeText})</span></h3>
+      <p style="font-size:12px; opacity:.92; margin:4px 0 8px;">
+        Glowing <span style="color:#ff4d6d; font-weight:800;">RED</span> slots show swapped cards (with Row 1 locked). The faded watermark in the center shows your original card.
+      </p>
+      <div class="tray cut" style="margin:0 auto 8px;"><div class="lbl">CUT CARD</div><div class="slot">${cardHTML(cutCard)}</div></div>
+      <div class="grid">${cellsHTML}</div>
+      <div class="scores" style="margin-top:6px;">
+        ${['Hand 1', 'Hand 2', 'Hand 3', 'Hand 4', 'Crib'].map((lbl, i) => {
+          const yours = Number(baseColScores[i] ?? 0);
+          const opt = optimalColScores[i];
+          const delta = opt - yours;
+          const goodDelta = isMin ? delta < 0 : delta > 0;
+          const tag = delta !== 0
+            ? `<span style="color:${goodDelta ? '#4ade80' : '#ff6b81'}; font-size:10px;"> (${delta > 0 ? `+${delta}` : delta})</span>`
+            : '';
+          return `<div class="sc">${lbl}<b>${opt}</b>${tag}</div>`;
+        }).join('')}
+      </div>
+      <div style="margin-top:10px; padding:8px 10px; border-radius:8px; background:rgba(255,45,85,.12); border:1px solid rgba(255,77,109,.45); font-size:12px;">
+        <div style="font-weight:800; color:#ff8fa3; margin-bottom:4px;">📍 Where Mistakes Happened (By Row)</div>
+        ${rowBreakdownHTML}
+      </div>`;
+
+    m.querySelectorAll('[data-opt-view]').forEach(btn => btn.onclick = () => {
+      activeMode = btn.getAttribute('data-opt-view');
+      renderOptModal();
+    });
+  };
+
+  renderOptModal();
 }
 
 function showResult() {
@@ -2473,7 +2622,7 @@ function showResult() {
   const ch = is1v1 ? allChallenges.find(x => String(x.id) === String(chId)) : null;
   const isChallenger = ch ? String(ch.challenger_tag).toUpperCase() === profile.tag : true;
   const sab = ch?.sabotage_state || defaultSabotageState();
- const theirScores = ch && Array.isArray(isChallenger ? ch.opponent_scores : ch.challenger_scores)
+  const theirScores = ch && Array.isArray(isChallenger ? ch.opponent_scores : ch.challenger_scores)
     ? (isChallenger ? ch.opponent_scores : ch.challenger_scores) : [];
   const resolvedRounds = Array.isArray(sab.resolvedRounds) ? sab.resolvedRounds : [];
   const roundResolved = resolvedRounds.includes(handsDone);
@@ -2492,14 +2641,28 @@ function showResult() {
 
   const actualScore = Number(game.finalTotalScore ?? game.total);
   const ceilingData = settings.showCeiling ? computeMaxGridCeiling(game.grid, game.crib, game.cut, Boolean(settings.autofill)) : null;
+  const floorData = (settings.showCeiling && game.moon) ? computeMinGridFloor(game.grid, game.crib, game.cut, Boolean(settings.autofill)) : null;
   const ceilingMax = ceilingData ? ceilingData.maxScore : null;
   const leftOnTable = ceilingMax !== null ? Math.max(0, ceilingMax - actualScore) : null;
-  const ceilingHTML = leftOnTable !== null
-    ? `<div style="margin:6px 0; padding:6px 8px; border-radius:8px; background:rgba(250,204,21,.12); border:1px solid rgba(250,204,21,.45); font-size:12px; color:#fde047;">
+  const floorMin = floorData ? floorData.minScore : null;
+  const unneededPoints = floorMin !== null ? Math.max(0, actualScore - floorMin) : null;
+
+  let ceilingHTML = '';
+  if (game.moon && floorMin !== null && ceilingMax !== null) {
+    ceilingHTML = `<div style="margin:6px 0; padding:7px 8px; border-radius:8px; background:rgba(250,204,21,.12); border:1px solid rgba(250,204,21,.45); font-size:12px; color:#fde047; line-height:1.45;">
+      <div>🌙 Lowest Possible Score: <b>${floorMin} pts</b> (${unneededPoints === 0 ? 'Perfect Moon board!' : `<span style="color:#ff8fa3;">+${unneededPoints} unneeded pts</span>`})</div>
+      <div>🏆 Highest Possible Max: <b>${ceilingMax} pts</b> (${leftOnTable === 0 ? 'Max reached!' : `${leftOnTable} pts left on table`})</div>
+      <div style="margin-top:6px; display:flex; gap:6px; justify-content:center; flex-wrap:wrap;">
+        <button type="button" class="btn small gold-btn" id="view-min-btn" style="font-size:11px; padding:3px 10px;">🌙 Lowest Board</button>
+        <button type="button" class="btn small" id="view-optimal-btn" style="font-size:11px; padding:3px 10px;">🏆 Highest Board</button>
+      </div>
+    </div>`;
+  } else if (leftOnTable !== null) {
+    ceilingHTML = `<div style="margin:6px 0; padding:6px 8px; border-radius:8px; background:rgba(250,204,21,.12); border:1px solid rgba(250,204,21,.45); font-size:12px; color:#fde047;">
         📊 Optimal Board Max: <b>${ceilingMax} pts</b> (${leftOnTable === 0 ? 'Perfect board!' : `${leftOnTable} pts left on the table`})
         ${leftOnTable > 0 ? `<div style="margin-top:5px;"><button type="button" class="btn small gold-btn" id="view-optimal-btn" style="font-size:11px; padding:3px 10px;">🔍 View Optimal Board</button></div>` : ''}
-      </div>`
-    : '';
+      </div>`;
+  }
 
   box.innerHTML = `<div class="felt result-card" style="text-align:center"><h3>Total: ${actualScore} points ${goal}</h3>
     ${ceilingHTML}
@@ -2510,7 +2673,11 @@ function showResult() {
 
   const optBtn = box.querySelector('#view-optimal-btn');
   if (optBtn && ceilingData) {
-    optBtn.onclick = () => showOptimalBoardModal(ceilingData, game.grid, game.crib, game.cut, actualScore);
+    optBtn.onclick = () => showOptimalBoardModal(ceilingData, game.grid, game.crib, game.cut, actualScore, null, floorData, 'max');
+  }
+  const minBtn = box.querySelector('#view-min-btn');
+  if (minBtn && floorData) {
+    minBtn.onclick = () => showOptimalBoardModal(ceilingData, game.grid, game.crib, game.cut, actualScore, null, floorData, 'min');
   }
 
   box.querySelector('#replay').onclick = () => {
@@ -2523,7 +2690,7 @@ function showResult() {
     }
   };
   box.querySelector('#back').onclick = () => { game = null; save('cotd_game', null); render(); };
-if (waitingSabotage) {
+  if (waitingSabotage) {
     const pollTimer = setInterval(async () => {
       if (!game || !game.done || game.mode !== '1v1') { clearInterval(pollTimer); return; }
       await refreshCloudData();
@@ -2677,6 +2844,7 @@ function gameRows(list, extra) {
 }
 const CEILING_STORE_KEY = 'cotd_ceiling_store_v1';
 const globalCeilingCache = new Map();
+const globalFloorCache = new Map();
 let persistedCeilingStore = load(CEILING_STORE_KEY, {});
 let saveCeilingTimer = null;
 
@@ -2691,55 +2859,86 @@ function flushCeilingStore() {
   }, 250);
 }
 
+function buildMetricsFromStored(g, stored) {
+  const actual = Number(g.score);
+  const maxScore = stored.maxScore;
+  const left = Math.max(0, maxScore - actual);
+  const isMoon = Boolean(g.isMoonShot);
+  const minScore = typeof stored.minScore === 'number' ? stored.minScore : null;
+  const unneeded = minScore !== null ? Math.max(0, actual - minScore) : null;
+
+  let efficiency;
+  if (isMoon && minScore !== null) {
+    const span = Math.max(1, maxScore - minScore);
+    efficiency = Math.max(0, Math.min(100, ((maxScore - actual) / span) * 100));
+  } else {
+    efficiency = maxScore > 0 ? Math.min(100, (actual / maxScore) * 100) : 100;
+  }
+
+  return {
+    game: g,
+    isMoon,
+    maxScore,
+    left,
+    minScore,
+    unneeded,
+    efficiency,
+    mistakeRows: Array.isArray(stored.mistakeRows) ? stored.mistakeRows : [],
+    minMistakeRows: Array.isArray(stored.minMistakeRows) ? stored.minMistakeRows : [],
+  };
+}
+
 function getGameCeilingMetrics(g) {
   if (!g?.boardSnapshot) return null;
   const idKey = String(g.id);
   const snap = g.boardSnapshot;
+  const isMoon = Boolean(g.isMoonShot);
 
   // 1. Check permanent localStorage cache first (0ms)
   const stored = persistedCeilingStore[idKey];
-  if (stored && typeof stored.maxScore === 'number') {
-    const left = Math.max(0, stored.maxScore - Number(g.score));
-    return {
-      game: g,
-      maxScore: stored.maxScore,
-      left,
-      efficiency: stored.maxScore > 0 ? Math.min(100, (Number(g.score) / stored.maxScore) * 100) : 100,
-      mistakeRows: Array.isArray(stored.mistakeRows) ? stored.mistakeRows : [],
-    };
+  if (stored && typeof stored.maxScore === 'number' && (!isMoon || typeof stored.minScore === 'number')) {
+    return buildMetricsFromStored(g, stored);
   }
 
   // 2. Check if already stored on the snapshot itself (for newly finished games)
-  if (typeof snap.maxScore === 'number') {
-    const mistakeRows = Array.isArray(snap.mistakeRows) ? snap.mistakeRows : [];
-    persistedCeilingStore[idKey] = { maxScore: snap.maxScore, mistakeRows };
-    flushCeilingStore();
-    const left = Math.max(0, snap.maxScore - Number(g.score));
-    return {
-      game: g,
+  if (typeof snap.maxScore === 'number' && (!isMoon || typeof snap.minScore === 'number')) {
+    const nextEntry = {
       maxScore: snap.maxScore,
-      left,
-      efficiency: snap.maxScore > 0 ? Math.min(100, (Number(g.score) / snap.maxScore) * 100) : 100,
-      mistakeRows,
+      mistakeRows: Array.isArray(snap.mistakeRows) ? snap.mistakeRows : [],
+      minScore: typeof snap.minScore === 'number' ? snap.minScore : null,
+      minMistakeRows: Array.isArray(snap.minMistakeRows) ? snap.minMistakeRows : [],
     };
+    persistedCeilingStore[idKey] = nextEntry;
+    flushCeilingStore();
+    return buildMetricsFromStored(g, nextEntry);
   }
 
   // 3. Otherwise solve once and save to localStorage forever
-  const res = computeMaxGridCeiling(snap.grid, snap.crib, snap.cut, snap.autofill !== false);
+  const res = (stored && typeof stored.maxScore === 'number')
+    ? { maxScore: stored.maxScore, rowMistakeInfo: [] }
+    : computeMaxGridCeiling(snap.grid, snap.crib, snap.cut, snap.autofill !== false);
   if (!res) return null;
-  const mistakeRows = res.rowMistakeInfo.filter(r => r.swappedCount > 0).map(r => r.row);
-  persistedCeilingStore[idKey] = { maxScore: res.maxScore, mistakeRows };
-  flushCeilingStore();
-  globalCeilingCache.set(idKey, res);
 
-  const left = Math.max(0, res.maxScore - Number(g.score));
-  return {
-    game: g,
-    maxScore: res.maxScore,
-    left,
-    efficiency: res.maxScore > 0 ? Math.min(100, (Number(g.score) / res.maxScore) * 100) : 100,
-    mistakeRows,
-  };
+  const mistakeRows = (stored && Array.isArray(stored.mistakeRows))
+    ? stored.mistakeRows
+    : res.rowMistakeInfo.filter(r => r.swappedCount > 0).map(r => r.row);
+  if (res.optimalGrid) globalCeilingCache.set(idKey, res);
+
+  let minScore = null;
+  let minMistakeRows = [];
+  if (isMoon) {
+    const floorRes = computeMinGridFloor(snap.grid, snap.crib, snap.cut, snap.autofill !== false);
+    if (floorRes) {
+      minScore = floorRes.minScore;
+      minMistakeRows = floorRes.rowMistakeInfo.filter(r => r.swappedCount > 0).map(r => r.row);
+      globalFloorCache.set(idKey, floorRes);
+    }
+  }
+
+  const nextEntry = { maxScore: res.maxScore, mistakeRows, minScore, minMistakeRows };
+  persistedCeilingStore[idKey] = nextEntry;
+  flushCeilingStore();
+  return buildMetricsFromStored(g, nextEntry);
 }
 
 function getFullCeilingDetail(g) {
@@ -2750,15 +2949,38 @@ function getFullCeilingDetail(g) {
   const res = computeMaxGridCeiling(snap.grid, snap.crib, snap.cut, snap.autofill !== false);
   if (res) {
     globalCeilingCache.set(idKey, res);
+    const prev = persistedCeilingStore[idKey] || {};
     const mistakeRows = res.rowMistakeInfo.filter(r => r.swappedCount > 0).map(r => r.row);
-    persistedCeilingStore[idKey] = { maxScore: res.maxScore, mistakeRows };
+    persistedCeilingStore[idKey] = { ...prev, maxScore: res.maxScore, mistakeRows };
+    flushCeilingStore();
+  }
+  return res;
+}
+
+function getFullFloorDetail(g) {
+  if (!g?.boardSnapshot) return null;
+  const idKey = String(g.id);
+  if (globalFloorCache.has(idKey)) return globalFloorCache.get(idKey);
+  const snap = g.boardSnapshot;
+  const res = computeMinGridFloor(snap.grid, snap.crib, snap.cut, snap.autofill !== false);
+  if (res) {
+    globalFloorCache.set(idKey, res);
+    const prev = persistedCeilingStore[idKey] || {};
+    const minMistakeRows = res.rowMistakeInfo.filter(r => r.swappedCount > 0).map(r => r.row);
+    persistedCeilingStore[idKey] = { ...prev, minScore: res.minScore, minMistakeRows };
     flushCeilingStore();
   }
   return res;
 }
 
 function hydrateCeilingStoreInBackground(gamesList) {
-  const uncached = gamesList.filter(g => g?.boardSnapshot && !persistedCeilingStore[String(g.id)]);
+  const uncached = gamesList.filter(g => {
+    if (!g?.boardSnapshot) return false;
+    const stored = persistedCeilingStore[String(g.id)];
+    if (!stored || typeof stored.maxScore !== 'number') return true;
+    if (g.isMoonShot && typeof stored.minScore !== 'number') return true;
+    return false;
+  });
   if (!uncached.length) return;
   let idx = 0;
   const processBatch = () => {
@@ -2850,13 +3072,13 @@ async function showStatsModal() {
 
     <section class="stats-summary-card" style="margin-top:8px;" id="left-on-table-card">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
-        <h3 style="margin:0;">📊 Points Left on Table</h3>
+        <h3 style="margin:0;" id="lot-section-title">📊 Points Left on Table</h3>
         <span style="font-size:11px; opacity:.8;" id="lot-scope-badge">Standard · All-Time</span>
       </div>
       <div id="lot-stats-body"></div>
       <div class="history-header" style="margin-top:8px;">
         <h4>Per-Game Efficiency (Tap to Inspect)</h4>
-        <span style="font-size:11px; opacity:.75;">Actual vs Optimal</span>
+        <span style="font-size:11px; opacity:.75;" id="lot-sub-hint">Actual vs Optimal</span>
       </div>
       <div class="history-scroll" id="lot-history-table"></div>
       <div id="lot-history-more"></div>
@@ -2935,9 +3157,13 @@ async function showStatsModal() {
   const renderLeftOnTableStats = () => {
     const isMoon = activeDataset === 'moon';
     const myGames = getFilteredPersonalGames();
-    // Instant all-games summary via permanent localStorage cache
     const allAnalyzed = analyzeGamesCeiling(myGames, Infinity);
     const visibleAnalyzed = allAnalyzed.slice(0, lotVisibleCount);
+
+    const titleEl = m.querySelector('#lot-section-title');
+    if (titleEl) titleEl.textContent = isMoon ? '🌙 Moon Board Range & Unneeded Points' : '📊 Points Left on Table';
+    const subHintEl = m.querySelector('#lot-sub-hint');
+    if (subHintEl) subHintEl.textContent = isMoon ? 'You vs Min / Max' : 'Actual vs Optimal';
 
     const scopeLabel = `${isMoon ? 'Moon' : 'Standard'} · ${activeLimit === 'all' ? `All-Time (${allAnalyzed.length})` : `Last ${allAnalyzed.length}`}`;
     const badge = m.querySelector('#lot-scope-badge');
@@ -2948,7 +3174,7 @@ async function showStatsModal() {
     const moreLotWrap = m.querySelector('#lot-history-more');
 
     if (!allAnalyzed.length) {
-      body.innerHTML = '<p class="empty-note">Play a game to see your Points Left on Table analytics.</p>';
+      body.innerHTML = '<p class="empty-note">Play a game to see your board efficiency analytics.</p>';
       tbl.innerHTML = '';
       moreLotWrap.innerHTML = '';
       return;
@@ -2956,13 +3182,17 @@ async function showStatsModal() {
 
     const leftArr = allAnalyzed.map(a => a.left);
     const avgLeft = leftArr.reduce((s, v) => s + v, 0) / leftArr.length;
-    const perfectCount = leftArr.filter(v => v === 0).length;
-    const perfectPct = ((perfectCount / allAnalyzed.length) * 100).toFixed(1);
     const avgEff = allAnalyzed.reduce((s, a) => s + a.efficiency, 0) / allAnalyzed.length;
+
+    const perfectCount = isMoon
+      ? allAnalyzed.filter(a => a.unneeded === 0).length
+      : leftArr.filter(v => v === 0).length;
+    const perfectPct = ((perfectCount / allAnalyzed.length) * 100).toFixed(1);
 
     const rowMissCounts = [0, 0, 0, 0];
     for (const a of allAnalyzed) {
-      for (const rNum of a.mistakeRows) {
+      const rowsList = isMoon ? a.minMistakeRows : a.mistakeRows;
+      for (const rNum of rowsList) {
         if (rNum >= 1 && rNum <= 4) rowMissCounts[rNum - 1]++;
       }
     }
@@ -2972,49 +3202,102 @@ async function showStatsModal() {
       ? `Row ${worstRowIdx + 1} (${Math.round((maxRowMiss / allAnalyzed.length) * 100)}% of games)`
       : 'None yet!';
 
-    body.innerHTML = `
-      <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:6px; text-align:center; margin:6px 0;">
-        <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
-          <div style="font-size:10px; opacity:.75;">AVG LEFT</div>
-          <b style="color:#ff8fa3; font-size:15px;">${avgLeft.toFixed(1)} pts</b>
+    if (isMoon) {
+      const avgUnneeded = allAnalyzed.reduce((s, a) => s + (a.unneeded ?? 0), 0) / allAnalyzed.length;
+      body.innerHTML = `
+        <div style="display:grid; grid-template-columns:repeat(2, 1fr); gap:6px; text-align:center; margin:6px 0;">
+          <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
+            <div style="font-size:10px; opacity:.75;">AVG UNNEEDED PTS</div>
+            <b style="color:#ff8fa3; font-size:15px;">+${avgUnneeded.toFixed(1)} pts</b>
+          </div>
+          <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
+            <div style="font-size:10px; opacity:.75;">AVG MAX MISSED</div>
+            <b style="color:#93c5fd; font-size:15px;">−${avgLeft.toFixed(1)} pts</b>
+          </div>
+          <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
+            <div style="font-size:10px; opacity:.75;">MOON EFFICIENCY</div>
+            <b style="color:#7ee787; font-size:15px;">${avgEff.toFixed(1)}%</b>
+          </div>
+          <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
+            <div style="font-size:10px; opacity:.75;">PERFECT LOW BOARDS</div>
+            <b style="color:#fde047; font-size:15px;">${perfectCount}/${allAnalyzed.length} (${perfectPct}%)</b>
+          </div>
         </div>
-        <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
-          <div style="font-size:10px; opacity:.75;">PLAY EFFICIENCY</div>
-          <b style="color:#7ee787; font-size:15px;">${avgEff.toFixed(1)}%</b>
-        </div>
-        <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
-          <div style="font-size:10px; opacity:.75;">PERFECT BOARDS</div>
-          <b style="color:#fde047; font-size:15px;">${perfectCount}/${allAnalyzed.length} (${perfectPct}%)</b>
-        </div>
-      </div>
-      <div style="font-size:12px; padding:6px 8px; border-radius:8px; background:rgba(255,45,85,.12); border:1px solid rgba(255,77,109,.35); margin-bottom:6px;">
-        📍 <b>Most Common Mistake Placement:</b> <span style="color:#ff8fa3; font-weight:700;">${worstRowText}</span>
-      </div>`;
+        <div style="font-size:12px; padding:6px 8px; border-radius:8px; background:rgba(255,45,85,.12); border:1px solid rgba(255,77,109,.35); margin-bottom:6px;">
+          📍 <b>Most Common Unneeded-Point Row:</b> <span style="color:#ff8fa3; font-weight:700;">${worstRowText}</span>
+        </div>`;
 
-    tbl.innerHTML = `<table>
-      <thead><tr><th>#</th><th>You</th><th>Max</th><th>Left</th><th>Mistake Rows</th><th>Date</th></tr></thead>
-      <tbody>${visibleAnalyzed.map((a, idx) => {
-        const g = a.game;
-        const rowsMissed = a.mistakeRows.map(r => `R${r}`).join(',') || '—';
-        const leftColor = a.left === 0 ? '#7ee787' : (a.left <= 4 ? '#fde047' : '#ff8fa3');
-        return `<tr class="clickable-row" data-lot-game="${escapeHTML(g.id)}" title="Tap to inspect optimal vs actual board">
-          <td>${idx + 1}</td>
-          <td><b>${g.score}</b></td>
-          <td>${a.maxScore}</td>
-          <td style="color:${leftColor}; font-weight:800;">${a.left === 0 ? '0 ★' : `−${a.left}`}</td>
-          <td style="font-size:11px;">${rowsMissed}</td>
-          <td>${escapeHTML(g.dateKey)}</td>
-        </tr>`;
-      }).join('')}</tbody>
-    </table>`;
+      tbl.innerHTML = `<table>
+        <thead><tr><th>#</th><th>You</th><th>Min</th><th>Unneeded</th><th>Max (Left)</th><th>Date</th></tr></thead>
+        <tbody>${visibleAnalyzed.map((a, idx) => {
+          const g = a.game;
+          const uVal = a.unneeded ?? 0;
+          const uColor = uVal === 0 ? '#7ee787' : (uVal <= 4 ? '#fde047' : '#ff8fa3');
+          return `<tr class="clickable-row" data-lot-game="${escapeHTML(g.id)}" title="Tap to inspect Lowest vs Highest possible board">
+            <td>${idx + 1}</td>
+            <td><b>${g.score}</b></td>
+            <td>${a.minScore ?? '—'}</td>
+            <td style="color:${uColor}; font-weight:800;">${uVal === 0 ? '0 ★' : `+${uVal}`}</td>
+            <td style="font-size:11px; opacity:.9;">${a.maxScore} (${a.left === 0 ? '0' : `−${a.left}`})</td>
+            <td>${escapeHTML(g.dateKey)}</td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table>`;
+    } else {
+      body.innerHTML = `
+        <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:6px; text-align:center; margin:6px 0;">
+          <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
+            <div style="font-size:10px; opacity:.75;">AVG LEFT</div>
+            <b style="color:#ff8fa3; font-size:15px;">${avgLeft.toFixed(1)} pts</b>
+          </div>
+          <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
+            <div style="font-size:10px; opacity:.75;">PLAY EFFICIENCY</div>
+            <b style="color:#7ee787; font-size:15px;">${avgEff.toFixed(1)}%</b>
+          </div>
+          <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
+            <div style="font-size:10px; opacity:.75;">PERFECT BOARDS</div>
+            <b style="color:#fde047; font-size:15px;">${perfectCount}/${allAnalyzed.length} (${perfectPct}%)</b>
+          </div>
+        </div>
+        <div style="font-size:12px; padding:6px 8px; border-radius:8px; background:rgba(255,45,85,.12); border:1px solid rgba(255,77,109,.35); margin-bottom:6px;">
+          📍 <b>Most Common Mistake Placement:</b> <span style="color:#ff8fa3; font-weight:700;">${worstRowText}</span>
+        </div>`;
+
+      tbl.innerHTML = `<table>
+        <thead><tr><th>#</th><th>You</th><th>Max</th><th>Left</th><th>Mistake Rows</th><th>Date</th></tr></thead>
+        <tbody>${visibleAnalyzed.map((a, idx) => {
+          const g = a.game;
+          const rowsMissed = a.mistakeRows.map(r => `R${r}`).join(',') || '—';
+          const leftColor = a.left === 0 ? '#7ee787' : (a.left <= 4 ? '#fde047' : '#ff8fa3');
+          return `<tr class="clickable-row" data-lot-game="${escapeHTML(g.id)}" title="Tap to inspect optimal vs actual board">
+            <td>${idx + 1}</td>
+            <td><b>${g.score}</b></td>
+            <td>${a.maxScore}</td>
+            <td style="color:${leftColor}; font-weight:800;">${a.left === 0 ? '0 ★' : `−${a.left}`}</td>
+            <td style="font-size:11px;">${rowsMissed}</td>
+            <td>${escapeHTML(g.dateKey)}</td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table>`;
+    }
 
     tbl.querySelectorAll('[data-lot-game]').forEach(tr => tr.onclick = () => {
       const entry = visibleAnalyzed.find(a => String(a.game.id) === tr.getAttribute('data-lot-game'));
       if (entry) {
         const snap = entry.game.boardSnapshot;
         const fullCeiling = getFullCeilingDetail(entry.game);
-        if (fullCeiling) {
-          showOptimalBoardModal(fullCeiling, snap.grid, snap.crib, snap.cut, Number(entry.game.score), snap.scores);
+        const fullFloor = entry.isMoon ? getFullFloorDetail(entry.game) : null;
+        if (fullCeiling || fullFloor) {
+          showOptimalBoardModal(
+            fullCeiling,
+            snap.grid,
+            snap.crib,
+            snap.cut,
+            Number(entry.game.score),
+            snap.scores,
+            fullFloor,
+            entry.isMoon ? 'min' : 'max'
+          );
         }
       }
     });
@@ -3225,15 +3508,56 @@ async function showFriendsModal() {
     const theirs = summarize(theirGames.map(g => g.score));
     const isFriend = getMyFriends().includes(selectedFriend);
 
-    // Full scope summary via persistent cache + paginated table
     const allAnalyzed = analyzeGamesCeiling(theirGames, Infinity);
     const visibleAnalyzed = allAnalyzed.slice(0, friendLotLimit);
     const avgLeft = allAnalyzed.length ? (allAnalyzed.reduce((s, a) => s + a.left, 0) / allAnalyzed.length).toFixed(1) : '—';
+    const avgUnneeded = (isMoon && allAnalyzed.length)
+      ? (allAnalyzed.reduce((s, a) => s + (a.unneeded ?? 0), 0) / allAnalyzed.length).toFixed(1)
+      : '—';
     const avgEff = allAnalyzed.length ? (allAnalyzed.reduce((s, a) => s + a.efficiency, 0) / allAnalyzed.length).toFixed(1) + '%' : '—';
-    const perfects = allAnalyzed.filter(a => a.left === 0).length;
+    const perfects = isMoon
+      ? allAnalyzed.filter(a => a.unneeded === 0).length
+      : allAnalyzed.filter(a => a.left === 0).length;
     const perfectPct = allAnalyzed.length ? ` (${((perfects / allAnalyzed.length) * 100).toFixed(1)}%)` : '';
 
     const visibleHands = theirGames.slice(0, friendHistLimit);
+
+    const lotMetricsGrid = isMoon
+      ? `<div style="display:grid; grid-template-columns:repeat(2, 1fr); gap:6px; text-align:center; margin-bottom:6px;">
+          <div style="padding:5px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">AVG UNNEEDED</div><b style="color:#ff8fa3;">+${avgUnneeded} pts</b></div>
+          <div style="padding:5px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">AVG MAX MISSED</div><b style="color:#93c5fd;">−${avgLeft} pts</b></div>
+          <div style="padding:5px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">EFFICIENCY</div><b style="color:#7ee787;">${avgEff}</b></div>
+          <div style="padding:5px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">PERFECT LOW</div><b style="color:#fde047;">${perfects}/${allAnalyzed.length}${perfectPct}</b></div>
+        </div>`
+      : `<div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:6px; text-align:center; margin-bottom:6px;">
+          <div style="padding:5px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">AVG LEFT</div><b style="color:#ff8fa3;">${avgLeft} pts</b></div>
+          <div style="padding:5px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">EFFICIENCY</div><b style="color:#7ee787;">${avgEff}</b></div>
+          <div style="padding:5px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">PERFECT</div><b style="color:#fde047;">${perfects}/${allAnalyzed.length}${perfectPct}</b></div>
+        </div>`;
+
+    const lotTableHTML = isMoon
+      ? `<table>
+          <thead><tr><th>#</th><th>Score</th><th>Min</th><th>Unneeded</th><th>Max (Left)</th><th>Date</th></tr></thead>
+          <tbody>${visibleAnalyzed.map((a, idx) => {
+            const uVal = a.unneeded ?? 0;
+            return `<tr class="clickable-row" data-flot-idx="${idx}" title="Tap to inspect Lowest vs Highest possible board">
+              <td>${idx + 1}</td><td><b>${a.game.score}</b></td><td>${a.minScore ?? '—'}</td>
+              <td style="color:${uVal === 0 ? '#7ee787' : '#ff8fa3'}; font-weight:700;">${uVal === 0 ? '0 ★' : `+${uVal}`}</td>
+              <td style="font-size:11px;">${a.maxScore} (${a.left === 0 ? '0' : `−${a.left}`})</td><td>${escapeHTML(a.game.dateKey)}</td>
+            </tr>`;
+          }).join('') || '<tr><td colspan="6">No saved boards to analyze yet</td></tr>'}</tbody>
+        </table>`
+      : `<table>
+          <thead><tr><th>#</th><th>Score</th><th>Max</th><th>Left</th><th>Mistake Rows</th><th>Date</th></tr></thead>
+          <tbody>${visibleAnalyzed.map((a, idx) => {
+            const rowsMissed = a.mistakeRows.map(r => `R${r}`).join(',') || '—';
+            return `<tr class="clickable-row" data-flot-idx="${idx}" title="Tap to inspect their optimal board">
+              <td>${idx + 1}</td><td><b>${a.game.score}</b></td><td>${a.maxScore}</td>
+              <td style="color:${a.left === 0 ? '#7ee787' : '#ff8fa3'}; font-weight:700;">${a.left === 0 ? '0 ★' : `−${a.left}`}</td>
+              <td style="font-size:11px;">${rowsMissed}</td><td>${escapeHTML(a.game.dateKey)}</td>
+            </tr>`;
+          }).join('') || '<tr><td colspan="6">No saved boards to analyze yet</td></tr>'}</tbody>
+        </table>`;
 
     panel.innerHTML = `
       <section class="stats-summary-card" style="margin-top:8px;">
@@ -3254,24 +3578,10 @@ async function showFriendsModal() {
           </tbody>
         </table>
 
-        <h4 style="margin:10px 0 4px; color:#f3d27a;">📊 ${escapeHTML(selectedFriend)}'s Points Left on Table (${allAnalyzed.length} Games)</h4>
-        <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:6px; text-align:center; margin-bottom:6px;">
-          <div style="padding:5px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">AVG LEFT</div><b style="color:#ff8fa3;">${avgLeft} pts</b></div>
-          <div style="padding:5px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">EFFICIENCY</div><b style="color:#7ee787;">${avgEff}</b></div>
-          <div style="padding:5px; border-radius:8px; background:rgba(0,0,0,.3);"><div style="font-size:10px; opacity:.75;">PERFECT</div><b style="color:#fde047;">${perfects}/${allAnalyzed.length}${perfectPct}</b></div>
-        </div>
+        <h4 style="margin:10px 0 4px; color:#f3d27a;">${isMoon ? '🌙' : '📊'} ${escapeHTML(selectedFriend)}'s ${isMoon ? 'Moon Range & Unneeded Points' : 'Points Left on Table'} (${allAnalyzed.length} Games)</h4>
+        ${lotMetricsGrid}
         <div class="history-scroll" style="max-height:150px;">
-          <table>
-            <thead><tr><th>#</th><th>Score</th><th>Max</th><th>Left</th><th>Mistake Rows</th><th>Date</th></tr></thead>
-            <tbody>${visibleAnalyzed.map((a, idx) => {
-              const rowsMissed = a.mistakeRows.map(r => `R${r}`).join(',') || '—';
-              return `<tr class="clickable-row" data-flot-idx="${idx}" title="Tap to inspect their optimal board">
-                <td>${idx + 1}</td><td><b>${a.game.score}</b></td><td>${a.maxScore}</td>
-                <td style="color:${a.left === 0 ? '#7ee787' : '#ff8fa3'}; font-weight:700;">${a.left === 0 ? '0 ★' : `−${a.left}`}</td>
-                <td style="font-size:11px;">${rowsMissed}</td><td>${escapeHTML(a.game.dateKey)}</td>
-              </tr>`;
-            }).join('') || '<tr><td colspan="6">No saved boards to analyze yet</td></tr>'}</tbody>
-          </table>
+          ${lotTableHTML}
         </div>
         ${allAnalyzed.length > visibleAnalyzed.length ? `<button class="btn small" id="f-more-lot" style="margin-top:6px; width:100%;">Show 10 More Games (${visibleAnalyzed.length} of ${allAnalyzed.length})</button>` : ''}
 
@@ -3296,8 +3606,18 @@ async function showFriendsModal() {
       if (entry) {
         const snap = entry.game.boardSnapshot;
         const fullCeiling = getFullCeilingDetail(entry.game);
-        if (fullCeiling) {
-          showOptimalBoardModal(fullCeiling, snap.grid, snap.crib, snap.cut, Number(entry.game.score), snap.scores);
+        const fullFloor = entry.isMoon ? getFullFloorDetail(entry.game) : null;
+        if (fullCeiling || fullFloor) {
+          showOptimalBoardModal(
+            fullCeiling,
+            snap.grid,
+            snap.crib,
+            snap.cut,
+            Number(entry.game.score),
+            snap.scores,
+            fullFloor,
+            entry.isMoon ? 'min' : 'max'
+          );
         }
       }
     });
