@@ -296,12 +296,15 @@ h1 {
     overflow-y: auto;
 }
 
-input[type=text], input[type=number] {
-    font: 600 16px Inter;
+input[type=text], input[type=number], input[type=search] {
+    font: 600 16px Inter, sans-serif;
     padding: 10px;
     border-radius: 10px;
     border: 1px solid #c9a24a;
+    background: #ffffff;
+    color: #111827;
     width: 120px;
+    min-height: 42px;
 }
 
 table {
