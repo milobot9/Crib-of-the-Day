@@ -36,7 +36,7 @@ const lacrimosaTrack = 'assets/audio/lacrimosa.mp3';
 const EGG_COOLDOWN_MS = 45 * 60 * 1000;
 const HOT_COOLDOWN_MS = 120 * 60 * 1000;
 const LOSER_COOLDOWN_MS = 180 * 60 * 1000;
-const TARGET_VOL = 0.35;
+let TARGET_VOL = 0.35;
 let shuffledQueue = [];
 let currentLoungeTrack = null;
 let playingSpecialTrack = false;
@@ -242,6 +242,7 @@ const COIN = `<svg class="coin-svg" viewBox="0 0 20 20" aria-hidden="true"><defs
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 let settings = {
   music: true,
+  musicVolume: 0.35,
   sfx: true,
   quick: false,
   speed: 0.55,
@@ -253,6 +254,8 @@ let settings = {
   showCeiling: false,
   ...load('cotd_settings', {}),
 };
+TARGET_VOL = Number(settings.musicVolume ?? 0.35);
+deckA.volume = TARGET_VOL;
 let profile = load('cotd_profile', null);
 let game = load('cotd_game', null);
 let allGames = [];
@@ -2604,6 +2607,7 @@ function showResult() {
       save('cotd_game', game);
     }
 
+    const showShield = roundNum > 1;
     let shieldChoice = null; // { type: 'row'|'col', idx: 0..3 }
     let burnSelection = [];  // indices in game.sabotagePool
     let revealSelection = []; // indices in game.sabotagePool (subset of burnSelection)
@@ -2631,12 +2635,11 @@ function showResult() {
     };
 
     const renderSabotageDraft = () => {
-      highlightShieldOnBoard();
-      const shieldCards = getShieldCards();
-      const ready = Boolean(shieldChoice) && burnSelection.length === cfg.burn && revealSelection.length === cfg.chooseReveal;
+      if (showShield) highlightShieldOnBoard();
+      const shieldCards = showShield ? getShieldCards() : [];
+      const ready = (!showShield || Boolean(shieldChoice)) && burnSelection.length === cfg.burn && revealSelection.length === cfg.chooseReveal;
 
-      box.innerHTML = `<div class="felt result-card" style="text-align:left;">
-        <div class="eyebrow">🔥 SABOTAGE PHASE · AFTER HAND ${roundNum}/4 (HAND SCORE: ${game.finalTotalScore ?? game.total} PTS)</div>
+      const shieldSectionHTML = showShield ? `
         <h3 style="margin:4px 0 8px; color:#f3d27a;">1. Secret Shield (Protect 1 Row or 1 Column)</h3>
         <p style="font-size:12px; margin:0 0 6px; opacity:.9;">
           If your opponent tries to burn any of your shielded cards, the burn fizzles! Rows shield <b>5 cards</b> (incl. Crib); Columns shield <b>4 cards</b>.
@@ -2648,8 +2651,12 @@ function showResult() {
           ${[0, 1, 2, 3].map(c => `<button type="button" class="btn small ${shieldChoice?.type === 'col' && shieldChoice.idx === c ? 'gold-btn' : ''}" data-sh-type="col" data-sh-idx="${c}">Hand ${c + 1}</button>`).join('')}
         </div>
         ${shieldChoice ? `<div class="neon-shield-banner">🛡️ <span>SHIELDED:</span> ${shieldCards.map(c => `<span class="neon-card-chip ${c.s === 1 || c.s === 2 ? 'red' : 'blk'}">${formatCardText(c)}</span>`).join(' ')}</div>` : ''}
+      ` : '';
 
-        <h3 style="margin:6px 0 4px; color:#f3d27a;">2. Burn ${cfg.burn} of ${cfg.pool} Rival Cards &amp; Expose ${cfg.chooseReveal}</h3>
+      box.innerHTML = `<div class="felt result-card" style="text-align:left;">
+        <div class="eyebrow">🔥 SABOTAGE PHASE · AFTER HAND ${roundNum}/4 (HAND SCORE: ${game.finalTotalScore ?? game.total} PTS)</div>
+        ${shieldSectionHTML}
+        <h3 style="margin:6px 0 4px; color:#f3d27a;">${showShield ? '2. ' : ''}Burn ${cfg.burn} of ${cfg.pool} Rival Cards &amp; Expose ${cfg.chooseReveal}</h3>
         <p style="font-size:12px; margin:0 0 8px; opacity:.9;">
           Tap <b>${cfg.burn}</b> cards to burn (${burnSelection.length}/${cfg.burn}), then tap <b>👁️</b> on <b>${cfg.chooseReveal}</b> to expose (${revealSelection.length}/${cfg.chooseReveal})${cfg.randomReveal ? ` + <b>${cfg.randomReveal} random</b> leaks` : ''}.
         </p>
@@ -2670,7 +2677,7 @@ function showResult() {
 
         <p class="error-text" id="sab-err" style="margin:6px 0;"></p>
         <button class="btn gold-btn" id="lock-sabotage" type="button" style="width:100%; margin-top:6px;" ${ready ? '' : 'disabled'}>
-          🔥 Lock In Shield &amp; Sabotage
+          ${showShield ? '🔥 Lock In Shield &amp; Sabotage' : '🔥 Lock In Sabotage'}
         </button>
       </div>`;
 
@@ -2723,7 +2730,7 @@ function showResult() {
         const pendingKey = iAmC ? 'cPending' : 'oPending';
         nextState[pendingKey] = {
           round: roundNum,
-          shield: getShieldCards(),
+          shield: showShield ? getShieldCards() : [],
           burn: burnSelection.map(i => game.sabotagePool[i]),
           chosenReveal: revealSelection.map(i => game.sabotagePool[i]),
         };
@@ -2878,6 +2885,8 @@ function modal(html) {
 function showSettings() {
   const m = modal(`<h3>Settings</h3>
     <label class="row">Background Music <input type="checkbox" data-k="music" ${settings.music ? 'checked' : ''}></label>
+    <label class="row">Music Volume <span id="mvv">${Math.round(Number(settings.musicVolume ?? 0.35) * 100)}%</span>
+    <input type="range" min="0" max="1" step="0.05" value="${Number(settings.musicVolume ?? 0.35)}" id="mv" style="width:100%"></label>
     <label class="row">Card Sound Effects <input type="checkbox" data-k="sfx" ${settings.sfx ? 'checked' : ''}></label>
     <label class="row">Card Combo Glow <input type="checkbox" data-k="comboColors" ${settings.comboColors ? 'checked' : ''}></label>
     <label class="row">Hidden Crib (Dramatic Flip) <input type="checkbox" data-k="hiddenCrib" ${settings.hiddenCrib ? 'checked' : ''}></label>
@@ -2893,6 +2902,17 @@ function showSettings() {
     if (settings.music) ensureMusicPlaying(); else music.pause();
     if (game && (input.dataset.k === 'freePlayMeter' || input.dataset.k === 'showCeiling')) renderBoard();
   });
+  const mvSlider = m.querySelector('#mv');
+  if (mvSlider) {
+    mvSlider.oninput = e => {
+      const vol = Number(e.target.value);
+      settings.musicVolume = vol;
+      TARGET_VOL = vol;
+      activeDeck.volume = vol;
+      m.querySelector('#mvv').textContent = `${Math.round(vol * 100)}%`;
+      save('cotd_settings', settings);
+    };
+  }
   const spSlider = m.querySelector('#sp');
   if (spSlider) {
     spSlider.oninput = e => {
