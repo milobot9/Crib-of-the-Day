@@ -8,7 +8,6 @@ const RANKS = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K']
 const playlist = [
   'assets/audio/lounge-music.mp3',
   'assets/audio/lounge-music2.mp3',
-  'assets/audio/lounge-music3.mp3',
   'assets/audio/lounge-music4.mp3',
   'assets/audio/lounge-music5.mp3',
   'assets/audio/lounge-music6.mp3',
@@ -175,13 +174,18 @@ function check1v1LossStreakEasterEgg() {
 
 function checkEasterEggTriggers(finalScore, isMoon, recentScores) {
   // 1. Tragic Cold Stretch -> Dies Irae or Lacrimosa
-  // Fires on 3 straight Standard games under 27 OR 2 straight under 22 (or a single <= 16 disaster)
-  if (!isMoon) {
+  // Standard: 3 straight under 27, 2 straight under 22, or <= 16
+  // Moon: 3 straight over 15, 2 straight over 20, or >= 30
+  {
     const lastTwo = recentScores.slice(-2);
     const lastThree = recentScores.slice(-3);
-    const isTragic = finalScore <= 16
-      || (lastTwo.length === 2 && lastTwo.every(s => s < 22))
-      || (lastThree.length === 3 && lastThree.every(s => s < 27));
+    const isTragic = isMoon
+      ? (finalScore >= 30
+        || (lastTwo.length === 2 && lastTwo.every(s => s > 20))
+        || (lastThree.length === 3 && lastThree.every(s => s > 15)))
+      : (finalScore <= 16
+        || (lastTwo.length === 2 && lastTwo.every(s => s < 22))
+        || (lastThree.length === 3 && lastThree.every(s => s < 27)));
 
     if (isTragic) {
       const tragicTracks = [];
@@ -1637,6 +1641,9 @@ const search1v1 = main.querySelector('#home-1v1-search');
 
 async function startGame(mode, moon, predictedScore, isMoonBattle = false, isSabotage = false) {
   let excluded = [];
+  let seedStr = '';
+  let origCeiling = null;
+
   if (mode === '1v1' && active1v1Id) {
     const { data: fresh } = await supabase.from('challenges_1v1').select('*').eq('id', active1v1Id).maybeSingle();
     if (fresh) {
@@ -1646,6 +1653,16 @@ async function startGame(mode, moon, predictedScore, isMoonBattle = false, isSab
         ? (isC ? fresh.challenger_scores : fresh.opponent_scores) : [];
       const theirS = Array.isArray(isC ? fresh.opponent_scores : fresh.challenger_scores)
         ? (isC ? fresh.opponent_scores : fresh.challenger_scores) : [];
+      const handIdx = myS.length;
+
+      const meta = getMatchMeta1v1(fresh);
+      if (meta) {
+        const seedList = isC ? meta.cSeeds : meta.oSeeds;
+        const ceilList = isC ? meta.cCeilings : meta.oCeilings;
+        if (Array.isArray(seedList) && seedList[handIdx]) seedStr = seedList[handIdx];
+        if (Array.isArray(ceilList) && typeof ceilList[handIdx] === 'number') origCeiling = ceilList[handIdx];
+      }
+
       if (isSabotage || isSabotageMatch(fresh)) {
         isSabotage = true;
         const sab = fresh.sabotage_state || defaultSabotageState();
@@ -1667,7 +1684,7 @@ async function startGame(mode, moon, predictedScore, isMoonBattle = false, isSab
       }
     }
   }
-  const deck = makeDeck('', excluded);
+  const deck = makeDeck(seedStr, excluded);
   const forceMoon = mode === '1v1' && Boolean(isMoonBattle);
   const disableMoon = mode === '1v1' && Boolean(isSabotage);
   game = {
@@ -1678,6 +1695,7 @@ async function startGame(mode, moon, predictedScore, isMoonBattle = false, isSab
     isSabotage1v1: disableMoon,
     moon: disableMoon ? false : (forceMoon ? true : Boolean(moon)),
     predictedScore: mode === 'daily' ? Number(predictedScore) : null,
+    origCeiling,
     deck,
     grid: Array(16).fill(null),
     crib: [],
@@ -2098,13 +2116,14 @@ async function finishGame() {
       const handMin = floorSnap ? floorSnap.minScore : null;
 
       let entry;
-      if (isSab) {
+if (isSab) {
+        const origMax = typeof game.origCeiling === 'number' ? game.origCeiling : handMax;
         if (score >= 56) {
           const boosted = score + 10;
-          entry = { score: boosted, actualScore: score, bonusPts: 10, maxScore: handMax };
+          entry = { score: boosted, actualScore: score, bonusPts: 10, maxScore: handMax, origMaxScore: origMax };
           game.effective1v1Label = `🔥 56+ Monster Hand! ${score} + 10 bonus = ${boosted} pts`;
         } else {
-          entry = { score, maxScore: handMax };
+          entry = { score, maxScore: handMax, origMaxScore: origMax };
           game.effective1v1Label = `${score} pts (Sabotage Cumulative)`;
         }
       } else if (isMoonBattle) {
@@ -2945,9 +2964,32 @@ function show1v1MatchRecapModal(ch) {
   const won = ch.winner_tag === profile.tag;
   const tie = ch.winner_tag === 'TIE';
 
-  const myBoardStats = summarize1v1CeilingStats(myScores, isMoon1v1);
+const myBoardStats = summarize1v1CeilingStats(myScores, isMoon1v1);
   const theirBoardStats = summarize1v1CeilingStats(theirScores, isMoon1v1);
 
+  const sumOrigMax = entries => (Array.isArray(entries) ? entries : []).slice(0, 4).reduce((s, item) => {
+    if (typeof item === 'object' && item !== null && typeof item.origMaxScore === 'number') return s + item.origMaxScore;
+    if (typeof item === 'object' && item !== null && typeof item.maxScore === 'number') return s + item.maxScore;
+    return s;
+  }, 0);
+
+  const myOrigMax = isSab ? sumOrigMax(myScores) : null;
+  const theirOrigMax = isSab ? sumOrigMax(theirScores) : null;
+  const myBurnDrop = (isSab && myOrigMax && myBoardStats.hasCeiling) ? (myOrigMax - myBoardStats.ceilingSum) : null;
+  const theirBurnDrop = (isSab && theirOrigMax && theirBoardStats.hasCeiling) ? (theirOrigMax - theirBoardStats.ceilingSum) : null;
+
+  const sabotageRowsHTML = isSab && myBoardStats.hasCeiling && theirBoardStats.hasCeiling ? `
+    <tr>
+      <th>Original 4-Hand Ceiling</th>
+      <td><b>${myOrigMax || '—'} pts</b></td>
+      <td><b>${theirOrigMax || '—'} pts</b></td>
+    </tr>
+    <tr>
+      <th>Burn Impact (on Ceiling)</th>
+      <td style="color:${myBurnDrop > 0 ? '#ff8fa3' : '#7ee787'};"><b>${myBurnDrop > 0 ? `−${myBurnDrop} pts` : (myBurnDrop < 0 ? `+${Math.abs(myBurnDrop)} pts` : '0 pts')}</b></td>
+      <td style="color:${theirBurnDrop > 0 ? '#ff8fa3' : '#7ee787'};"><b>${theirBurnDrop > 0 ? `−${theirBurnDrop} pts` : (theirBurnDrop < 0 ? `+${Math.abs(theirBurnDrop)} pts` : '0 pts')}</b></td>
+    </tr>
+  ` : '';
   const formatEntry = entry => {
     if (entry === undefined || entry === null) return '—';
     if (typeof entry === 'object') {
@@ -3006,8 +3048,9 @@ function show1v1MatchRecapModal(ch) {
           <td><b style="color:#f3d27a;">${myTotal}</b></td>
           <td><b>${theirTotal}</b></td>
         </tr>
+        ${sabotageRowsHTML}
         <tr>
-          <th>${ceilingLabel}</th>
+          <th>${isSab ? 'Real Ceiling (Post-Burn)' : ceilingLabel}</th>
           <td><b>${myCeilingText}</b></td>
           <td><b>${theirCeilingText}</b></td>
         </tr>
@@ -3034,7 +3077,7 @@ function statsSummary(scores, isMoon = false) {
   const s = stats(scores, isMoon);
   if (!s.n) return 'No games yet.';
   const bestLabel = s.best !== null ? ` · Best: ${s.best}` : '';
-  return `x̄ = ${s.mean.toFixed(2)} · s = ${s.sd.toFixed(2)} · n = ${s.n}${bestLabel}<br>90% Confidence Level: ${s.low.toFixed(2)} – ${s.high.toFixed(2)}<br><i>Range where your true population average score lies.</i>`;
+  return `Average Score = ${s.mean.toFixed(2)} · Std Dev = ${s.sd.toFixed(2)} · Games = ${s.n}${bestLabel}<br>90% Confidence Level: ${s.low.toFixed(2)} – ${s.high.toFixed(2)}<br><i>Range where your true population average score lies.</i>`;
 }
 
 function renderHistogramHTML(scores, isMoon = false) {
@@ -3272,8 +3315,9 @@ function analyzeGamesCeiling(gamesList, maxToAnalyze = 30) {
 async function showStatsModal() {
   await refreshCloudData();
 
-  let activeDataset = 'standard';
+let activeDataset = 'standard';
   let activeLimit = 'all';
+  let lotLimit = 'all';
   let winsOnly = false;
   let histVisibleCount = 30;
   let lotVisibleCount = 30;
@@ -3418,9 +3462,10 @@ async function showStatsModal() {
     }
   };
 
-  const renderLeftOnTableStats = () => {
+ const renderLeftOnTableStats = () => {
     const isMoon = activeDataset === 'moon';
-    const myGames = getFilteredPersonalGames();
+    let myGames = allGames.filter(g => g.playerTag === profile.tag && g.isMoonShot === isMoon);
+    if (lotLimit !== 'all') myGames = myGames.slice(0, Number(lotLimit));
     const allAnalyzed = analyzeGamesCeiling(myGames, Infinity);
     const visibleAnalyzed = allAnalyzed.slice(0, lotVisibleCount);
 
@@ -3429,7 +3474,7 @@ async function showStatsModal() {
     const subHintEl = m.querySelector('#lot-sub-hint');
     if (subHintEl) subHintEl.textContent = isMoon ? 'You vs Min / Max' : 'Actual vs Optimal';
 
-    const scopeLabel = `${isMoon ? 'Moon' : 'Standard'} · ${activeLimit === 'all' ? `All-Time (${allAnalyzed.length})` : `Last ${allAnalyzed.length}`}`;
+    const scopeLabel = `${isMoon ? 'Moon' : 'Standard'} · ${lotLimit === 'all' ? `All-Time (${allAnalyzed.length})` : `Last ${allAnalyzed.length}`}`;
     const badge = m.querySelector('#lot-scope-badge');
     if (badge) badge.textContent = scopeLabel;
 
@@ -3586,12 +3631,19 @@ async function showStatsModal() {
     renderLeftOnTableStats();
   });
 
-  m.querySelectorAll('#limit-tabs .tab-pill').forEach(btn => btn.onclick = () => {
+m.querySelectorAll('#limit-tabs .tab-pill').forEach(btn => btn.onclick = () => {
     activeLimit = btn.dataset.lim;
     histVisibleCount = 30;
     lotVisibleCount = 30;
     m.querySelectorAll('#limit-tabs .tab-pill').forEach(b => b.classList.toggle('active', b === btn));
     renderPersonalStats();
+    renderLeftOnTableStats();
+  });
+
+  m.querySelectorAll('#lot-limit-tabs .tab-pill').forEach(btn => btn.onclick = () => {
+    lotLimit = btn.dataset.llim;
+    lotVisibleCount = 30;
+    m.querySelectorAll('#lot-limit-tabs .tab-pill').forEach(b => b.classList.toggle('active', b === btn));
     renderLeftOnTableStats();
   });
 
@@ -4077,11 +4129,16 @@ ${(() => {
         <button class="btn small" id="toggle-wins">All Games</button>
       </div>
       <div class="history-scroll" id="personal-history-table"></div>
-    </section>
-    <section class="stats-summary-card" style="margin-top:8px;" id="left-on-table-card">
+    </section><section class="stats-summary-card" style="margin-top:8px;" id="left-on-table-card">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
-        <h3 style="margin:0;">📊 Points Left on Table (Advanced)</h3>
+        <h3 style="margin:0;" id="lot-section-title">📊 Points Left on Table</h3>
         <span style="font-size:11px; opacity:.8;" id="lot-scope-badge">Standard · All-Time</span>
+      </div>
+      <div class="pill-tabs sub" id="lot-limit-tabs" style="margin:6px 0;">
+        <button class="tab-pill active" data-llim="all">All-Time</button>
+        <button class="tab-pill" data-llim="10">Last 10</button>
+        <button class="tab-pill" data-llim="30">Last 30</button>
+        <button class="tab-pill" data-llim="100">Last 100</button>
       </div>
       <div id="lot-stats-body"></div>
       <div class="history-header" style="margin-top:8px;">
