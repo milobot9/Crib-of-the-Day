@@ -3383,6 +3383,12 @@ let activeDataset = 'standard';
         <h3 style="margin:0;" id="lot-section-title">📊 Points Left on Table</h3>
         <span style="font-size:11px; opacity:.8;" id="lot-scope-badge">Standard · All-Time</span>
       </div>
+      <div class="pill-tabs sub" id="lot-limit-tabs" style="margin:6px 0;">
+        <button class="tab-pill active" data-llim="all">All-Time</button>
+        <button class="tab-pill" data-llim="10">Last 10</button>
+        <button class="tab-pill" data-llim="30">Last 30</button>
+        <button class="tab-pill" data-llim="100">Last 100</button>
+      </div>
       <div id="lot-stats-body"></div>
       <div class="history-header" style="margin-top:8px;">
         <h4>Per-Game Efficiency (Tap to Inspect)</h4>
