@@ -980,24 +980,24 @@ html, body {
 }
 /* Neon Sabotage Graveyard */
 .graveyard-box {
-  margin-top: 8px;
-  padding: 8px 10px;
-  border-radius: 8px;
+  margin-top: 5px;
+  padding: 5px 8px;
+  border-radius: 7px;
   border: 1.5px solid #ff4d4d;
   background: rgba(28, 6, 8, 0.72);
-  box-shadow: 0 0 12px rgba(255, 60, 60, 0.25), inset 0 0 8px rgba(255, 60, 60, 0.14);
+  box-shadow: 0 0 10px rgba(255, 60, 60, 0.22), inset 0 0 6px rgba(255, 60, 60, 0.12);
 }
 .graveyard-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 6px;
-  font-size: 11px;
+  font-size: 10px;
   font-weight: 800;
   letter-spacing: 0.4px;
   color: #ff8585;
   text-shadow: 0 0 6px rgba(255, 77, 77, 0.55);
-  margin-bottom: 6px;
+  margin-bottom: 3px;
 }
 .grave-deck-pill {
   padding: 2px 7px;

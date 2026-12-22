@@ -802,15 +802,25 @@ function get1v1TierCoins(score, isMoon = false) {
 function settle1v1TierMatch(pAScores = [], pBScores = [], isMoon = false) {
   const getVal = item => (typeof item === 'object' && item !== null ? Number(item.actualScore ?? item.score) : Number(item));
   let netA = 0;
+  let aTotal = 0;
+  let bTotal = 0;
   const rounds = [];
   for (let i = 0; i < Math.min(pAScores.length, pBScores.length); i++) {
     const aScore = getVal(pAScores[i]);
     const bScore = getVal(pBScores[i]);
+    aTotal += aScore;
+    bTotal += bScore;
     const aCoins = get1v1TierCoins(aScore, isMoon);
     const bCoins = get1v1TierCoins(bScore, isMoon);
     const diff = aCoins - bCoins;
     netA += diff;
     rounds.push({ round: i + 1, aScore, bScore, aCoins, bCoins, diff });
+  }
+  // Clamp to 0 if the player with the better total score would lose coins due to a Bounty Tier swing
+  const aWonScore = isMoon ? aTotal < bTotal : aTotal > bTotal;
+  const bWonScore = isMoon ? bTotal < aTotal : bTotal > aTotal;
+  if ((aWonScore && netA < 0) || (bWonScore && netA > 0)) {
+    netA = 0;
   }
   return { netA, netB: -netA, rounds };
 }
@@ -1753,6 +1763,7 @@ const search1v1 = main.querySelector('#home-1v1-search');
 
 async function startGame(mode, moon, predictedScore, isMoonBattle = false, isSabotage = false) {
   let excluded = [];
+  let sabotageKnown = [];
   let seedStr = '';
   let origCeiling = null;
 
@@ -1793,6 +1804,7 @@ async function startGame(mode, moon, predictedScore, isMoonBattle = false, isSab
           return;
         }
         excluded = isC ? (sab.cBurned || []) : (sab.oBurned || []);
+        sabotageKnown = isC ? (sab.cKnown || []) : (sab.oKnown || []);
       }
     }
   }
@@ -1805,6 +1817,8 @@ async function startGame(mode, moon, predictedScore, isMoonBattle = false, isSab
     challengeId: mode === '1v1' ? active1v1Id : null,
     isMoonBattle: forceMoon,
     isSabotage1v1: disableMoon,
+    sabotageBurned: disableMoon ? excluded : [],
+    sabotageKnown: disableMoon ? sabotageKnown : [],
     moon: disableMoon ? false : (forceMoon ? true : Boolean(moon)),
     predictedScore: mode === 'daily' ? Number(predictedScore) : null,
     origCeiling,
@@ -1882,8 +1896,8 @@ function getLive1v1BoxHTML() {
 
     graveyardHTML = `<div class="graveyard-box">
       <div class="graveyard-head">
-        <span>🔥 GRAVEYARD · GONE FROM YOUR DECK</span>
-        <span class="grave-deck-pill">${52 - myBurned.length}/52 CARDS LEFT</span>
+        <span>🔥 GRAVEYARD</span>
+        <span class="grave-deck-pill">${52 - myBurned.length}/52 LEFT</span>
       </div>
       <div class="grave-chips">${chipsContent}</div>
       ${savedNote}
@@ -1923,21 +1937,26 @@ const coinStatusHTML = `<span style="color:${coinColor}; font-weight:800;">${coi
   const boxBg = isDoubleOrNothing ? 'rgba(245,158,11,.14)' : 'rgba(0,0,0,.35)';
   const boxShadow = isDoubleOrNothing ? '0 0 10px rgba(245,158,11,.25)' : 'none';
 
-  const modeLabel = isSab
-    ? `🔥 Sabotage 1v1 <button type="button" class="btn small" onclick="document.getElementById('help').click()" style="padding:1px 6px; font-size:10px; margin-left:4px;">?</button>`
-    : (isMoon1v1 ? '🌙 Moon 1v1' : '⚔️ 1v1');
-  const scoreLabel = isDoubleOrNothing ? 'POT (2×)' : 'POT';
+  const helpBtn = isSab
+    ? `<button type="button" onclick="document.getElementById('help').click()" style="width:18px; height:18px; padding:0; min-height:0; border-radius:999px; border:1px solid #f3d27a; background:rgba(0,0,0,.4); color:#f3d27a; font-size:11px; font-weight:800; line-height:1; cursor:pointer; vertical-align:middle; margin-left:3px;">?</button>`
+    : '';
+  const modeLabel = isSab ? `🔥 Sabotage${helpBtn}` : (isMoon1v1 ? '🌙 Moon' : '⚔️ 1v1');
+  const donPill = isDoubleOrNothing
+    ? `<span style="padding:1px 5px; border-radius:999px; background:#f59e0b; color:#1c1917; font-size:9px; font-weight:900;">2×</span>`
+    : '';
+  const scoreLabel = isDoubleOrNothing ? 'POT 2×' : 'POT';
 
-  return `<div id="live-1v1-box" style="margin:6px 0 8px; padding:8px 10px; border:${boxBorder}; border-radius:8px; background:${boxBg}; box-shadow:${boxShadow}; font-size:12px;">
-    <div class="row" style="margin:0;">
-      <div>
-        <b>${modeLabel} vs ${escapeHTML(rival)}</b>${donBadge} · Hand ${handNum}/4<br>
-        <span style="opacity:.9;">This hand: <b>${currentHandTotal} pts</b> (<b style="color:${thisHandColor};">${thisHandTierStr}${COIN}</b>)</span>
+  return `<div id="live-1v1-box" style="margin:4px 0 6px; padding:6px 8px; border:${boxBorder}; border-radius:8px; background:${boxBg}; box-shadow:${boxShadow}; font-size:11.5px; line-height:1.25;">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+      <div style="min-width:0;">
+        <div style="display:flex; align-items:center; gap:4px; flex-wrap:wrap;">
+          <b>${modeLabel} vs ${escapeHTML(rival)}</b>${donPill}<span style="opacity:.8;">· H${handNum}/4</span>
+        </div>
+        <div style="opacity:.9; margin-top:2px;">Hand: <b>${currentHandTotal}</b> (<b style="color:${thisHandColor};">${thisHandTierStr}${COIN}</b>) · Pts: <b>${myScore}–${theirScore}</b></div>
       </div>
-      <div style="text-align:right;">
-        <div style="font-size:10px; opacity:.85; color:${isDoubleOrNothing ? '#fbbf24' : 'inherit'}; font-weight:${isDoubleOrNothing ? '800' : '400'};">${scoreLabel}</div>
+      <div style="text-align:right; flex-shrink:0; padding-left:6px; border-left:1px solid rgba(255,255,255,.15);">
+        <div style="font-size:9px; opacity:.85; color:${isDoubleOrNothing ? '#fbbf24' : 'inherit'}; font-weight:800;">${scoreLabel}</div>
         <div style="font-size:13px;">${coinStatusHTML}</div>
-        <div style="font-size:10px; opacity:.75;">Pts: You ${myScore} · Them ${theirScore}</div>
       </div>
     </div>
     ${graveyardHTML}
@@ -2041,9 +2060,46 @@ let oddsFilter = { open: false, r: null, s: null };
 function getCardOddsHTML() {
   if (!game || game.cut || !settings.showCardOdds) return '';
 
-  // Remaining unseen cards in the deck right now
-  // (game.deck[0] is the face-up NEXT card, so unseen cards are game.deck.slice(1))
-  const unseen = game.deck.slice(1);
+  let unseen;
+  let hasFog = false;
+
+  if (game.mode === '1v1') {
+    const chId = game.challengeId || active1v1Id;
+    const ch = allChallenges.find(x => String(x.id) === String(chId));
+    if (ch && (isSabotageMatch(ch) || game.isSabotage1v1)) {
+      const isChallenger = String(ch.challenger_tag).toUpperCase() === profile.tag;
+      const sab = ch.sabotage_state || defaultSabotageState();
+      const myBurned = Array.isArray(game.sabotageBurned)
+        ? game.sabotageBurned
+        : (isChallenger ? (sab.cBurned || []) : (sab.oBurned || []));
+      const myKnownList = Array.isArray(game.sabotageKnown)
+        ? game.sabotageKnown
+        : (isChallenger ? (sab.cKnown || []) : (sab.oKnown || []));
+
+      hasFog = myBurned.length > myKnownList.length;
+
+      // Build what the player is actually ALLOWED to know is gone:
+      // 1. Cards visible on grid + crib + current Next Card
+      const knownGone = new Set();
+game.grid.filter(Boolean).forEach(c => knownGone.add(cardKey(c)));
+if (!settings.hiddenCrib) game.crib.filter(Boolean).forEach(c => knownGone.add(cardKey(c)));
+if (game.deck[0]) knownGone.add(cardKey(game.deck[0]));
+      // 2. Burned cards that were EXPOSED (not hidden in fog)
+      myKnownList.forEach(c => knownGone.add(cardKey(c)));
+
+      unseen = [];
+      for (let s = 0; s < 4; s++) {
+        for (let r = 1; r <= 13; r++) {
+          if (!knownGone.has(`${r}-${s}`)) unseen.push({ r, s });
+        }
+      }
+    } else {
+      unseen = game.deck.slice(1);
+    }
+  } else {
+    unseen = game.deck.slice(1);
+  }
+
   const totalUnseen = unseen.length;
 
   let label = 'Card Odds';
@@ -2060,9 +2116,10 @@ function getCardOddsHTML() {
     label = oddsFilter.r !== null && oddsFilter.s !== null
       ? `${rLbl}${sLbl}`
       : (oddsFilter.r !== null ? `Any ${rLbl}` : `Any ${sLbl}`);
-    resultText = `${matches}/${totalUnseen} (${pct}%)`;
+    resultText = hasFog
+      ? `${matches}/${totalUnseen} (~${pct}%)`
+      : `${matches}/${totalUnseen} (${pct}%)`;
   }
-
   const pickerHTML = oddsFilter.open ? `
     <div class="odds-picker">
       <div class="odds-picker-row">
@@ -2128,7 +2185,6 @@ function renderBoard() {
       <div class="tray cut"><div class="lbl">CUT CARD</div><div class="slot" id="cut"></div></div></div>
     ${getCardOddsHTML()}
     ${getLive1v1BoxHTML()}
-    ${getSabotageDamageReportHTML()}
     <label class="row">🌙 Shoot the Moon ${game.moon ? '(ON)' : ''} <input type="checkbox" id="moon" ${game.moon ? 'checked' : ''} ${moonLocked ? 'disabled' : ''}></label>
     <div class="board-with-meter">
       <div class="grid" id="grid"></div>
@@ -2136,8 +2192,6 @@ function renderBoard() {
     </div>
     <div class="scores">${['Hand 1', 'Hand 2', 'Hand 3', 'Hand 4', 'Crib'].map((l, i) => `<div class="sc">${l}<b id="sc${i}">${game.scores[i]}</b></div>`).join('')}</div>
     </div><div id="result"></div>`;
-  const dismissBtn = main.querySelector('#dismiss-damage-report');
-  if (dismissBtn) dismissBtn.onclick = () => { game.dismissedDamageReport = true; save('cotd_game', game); renderBoard(); };
   main.querySelector('#moon').onchange = e => { if (e.target.checked) { game.moon = true; save('cotd_game', game); renderBoard(); renderHud(); } };
   bindCardOddsEvents(main);
   const grid = main.querySelector('#grid');
