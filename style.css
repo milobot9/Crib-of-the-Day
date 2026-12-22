@@ -1283,3 +1283,77 @@ tr.clickable-row:hover {
   bottom: 4px;
   right: 6px;
 }
+/* Inline Mobile-Friendly Card Odds Picker */
+.odds-box {
+  margin: 6px 0 4px;
+  border-radius: 10px;
+  border: 1px solid rgba(243, 210, 122, 0.45);
+  background: rgba(0, 0, 0, 0.34);
+  overflow: hidden;
+}
+
+.odds-toggle {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 7px 10px;
+  background: transparent;
+  border: none;
+  color: #f5f0e1;
+  font: 600 12px Inter, sans-serif;
+  cursor: pointer;
+}
+
+.odds-toggle b {
+  color: #f3d27a;
+}
+
+.odds-result {
+  font-weight: 800;
+  color: #fde047;
+  font-variant-numeric: tabular-nums;
+}
+
+.odds-picker {
+  padding: 6px 8px 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.odds-picker-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-content: center;
+}
+
+.odds-chip {
+  min-width: 28px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(243, 210, 122, 0.4);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+  font: 700 12px Inter, sans-serif;
+  cursor: pointer;
+}
+
+.odds-chip.red {
+  color: #ff8fa3;
+}
+
+.odds-chip.active {
+  background: #f3d27a;
+  color: #18261d;
+  border-color: #fde047;
+}
+
+.odds-chip.clear {
+  background: rgba(244, 63, 94, 0.18);
+  border-color: rgba(244, 63, 94, 0.5);
+  color: #fda4af;
+}

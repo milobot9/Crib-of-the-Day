@@ -5,7 +5,7 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 const root = document.getElementById('game-container');
 const SUITS = ['♠', '♥', '♦', '♣'];
 const RANKS = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
-const playlist = [
+const loungePlaylist = [
   'assets/audio/lounge-music.mp3',
   'assets/audio/lounge-music2.mp3',
   'assets/audio/lounge-music4.mp3',
@@ -20,6 +20,23 @@ const playlist = [
   'assets/audio/lounge-music14.mp3',
   'assets/audio/lounge-music15.mp3',
 ];
+
+const christmasPlaylist = [
+  'assets/audio/christmas (1).mp3',
+  'assets/audio/christmas (2).mp3',
+  'assets/audio/christmas (3).mp3',
+  'assets/audio/christmas (4).mp3',
+  'assets/audio/christmas (5).mp3',
+  'assets/audio/christmas (6).mp3',
+  'assets/audio/christmas (7).mp3',
+  'assets/audio/christmas (8).mp3',
+  'assets/audio/christmas (9).mp3',
+];
+
+// 11 = December, 0 = January (based on the user's local device clock)
+const currentMonth = new Date().getMonth();
+const isHolidaySeason = currentMonth === 11 || currentMonth === 0;
+const playlist = isHolidaySeason ? christmasPlaylist : loungePlaylist;
 
 const hotPlaylist = [
   'assets/audio/hot-streak1.mp3',
@@ -236,6 +253,7 @@ function checkEasterEggTriggers(finalScore, isMoon, recentScores) {
 }
 
 const snap = new Audio('assets/audio/card-snap.mp3');
+snap.volume = 0.15;
 const load = (k, d) => JSON.parse(localStorage.getItem(k) ?? 'null') ?? d;
 const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
 const COIN = `<svg class="coin-svg" viewBox="0 0 20 20" aria-hidden="true"><defs><radialGradient id="cg" cx="35%" cy="30%" r="70%"><stop offset="0%" stop-color="#fef9c3"/><stop offset="45%" stop-color="#f3d27a"/><stop offset="85%" stop-color="#b88928"/><stop offset="100%" stop-color="#855d12"/></radialGradient></defs><circle cx="10" cy="10" r="9" fill="url(#cg)" stroke="#fef08a" stroke-width="1"/><circle cx="10" cy="10" r="6.2" fill="none" stroke="#92400e" stroke-opacity=".45" stroke-width="1"/><path d="M10 6.2v7.6" stroke="#78350f" stroke-opacity=".65" stroke-width="1.6" stroke-linecap="round"/></svg>`;
@@ -252,6 +270,7 @@ let settings = {
   hiddenCrib: true,
   freePlayMeter: true,
   showCeiling: false,
+  showCardOdds: true,
   ...load('cotd_settings', {}),
 };
 TARGET_VOL = Number(settings.musicVolume ?? 0.35);
@@ -566,12 +585,56 @@ function generateFair1v1MatchMeta(isMoonBattle = false, isSabotage = false) {
   const isMoonFloor = Boolean(isMoonBattle) && !isSabotage;
   const candidates = [];
 
-  for (let i = 0; i < 36; i++) {
+  // Strictly match each hand by exact max ceiling (guarantees identical bracket too)
+  const byCeiling = {};
+  const usablePairs = [];
+  let attempts = 0;
+  while (usablePairs.length < 4 && attempts < 240) {
+    attempts++;
     const seed = randomSeedString1v1();
     const val = evaluateSeedMetric1v1(seed, isMoonFloor, []);
-    if (typeof val === 'number') candidates.push({ seed, val });
+    if (typeof val !== 'number') continue;
+    const cand = { seed, val, bracket: getCeilingBracket(val) };
+    if (!byCeiling[val]) byCeiling[val] = [];
+    byCeiling[val].push(cand);
+    if (byCeiling[val].length >= 2) {
+      const a = byCeiling[val].pop();
+      const b = byCeiling[val].pop();
+      usablePairs.push([a, b]);
+    }
   }
-  if (candidates.length < 8) return null;
+
+  // Only fall back to exact bracket pairing if 4 exact-ceiling pairs weren't found
+  if (usablePairs.length < 4) {
+    const leftovers = Object.values(byCeiling).flat();
+    const byBracket = {};
+    for (const cand of leftovers) {
+      (byBracket[cand.bracket] ??= []).push(cand);
+    }
+    for (const list of Object.values(byBracket)) {
+      while (list.length >= 2 && usablePairs.length < 4) {
+        usablePairs.push([list.pop(), list.pop()]);
+      }
+    }
+  }
+
+  if (usablePairs.length < 4) return null;
+
+  const chosen = usablePairs.slice(0, 4);
+  const cSet = chosen.map(p => p[0]);
+  const oSet = chosen.map(p => p[1]);
+  return {
+    equalTarget: cSet.reduce((s, x) => s + x.val, 0),
+    metricType: isMoonFloor ? 'min' : 'max',
+    cSeeds: cSet.map(x => x.seed),
+    oSeeds: oSet.map(x => x.seed),
+    cCeilings: cSet.map(x => x.val),
+    oCeilings: oSet.map(x => x.val),
+    cBrackets: cSet.map(x => x.bracket),
+    oBrackets: oSet.map(x => x.bracket),
+    cActuals: [],
+    oActuals: [],
+  };
 
   const mean1 = candidates.reduce((s, x) => s + x.val, 0) / candidates.length;
   const var1 = candidates.reduce((s, x) => s + (x.val - mean1) ** 2, 0) / candidates.length;
@@ -714,6 +777,52 @@ function resolveSabotageRound(state, roundNum) {
 
 function top3Total1v1(entries, isMoonBattle = false) {
   return sumAllHands1v1(entries);
+}
+
+function get1v1TierCoins(score, isMoon = false) {
+  const s = Number(score);
+  if (isMoon) {
+    if (s <= 5)  return 10;
+    if (s <= 10) return 5;
+    if (s <= 14) return 1;
+    if (s <= 20) return 0;
+    if (s <= 25) return -1;
+    if (s <= 30) return -2;
+    return -5;
+  }
+  if (s >= 51) return 10;
+  if (s >= 46) return 5;
+  if (s >= 41) return 1;
+  if (s >= 31) return 0;
+  if (s >= 26) return -1;
+  if (s >= 20) return -2;
+  return -5;
+}
+
+function settle1v1TierMatch(pAScores = [], pBScores = [], isMoon = false) {
+  const getVal = item => (typeof item === 'object' && item !== null ? Number(item.actualScore ?? item.score) : Number(item));
+  let netA = 0;
+  const rounds = [];
+  for (let i = 0; i < Math.min(pAScores.length, pBScores.length); i++) {
+    const aScore = getVal(pAScores[i]);
+    const bScore = getVal(pBScores[i]);
+    const aCoins = get1v1TierCoins(aScore, isMoon);
+    const bCoins = get1v1TierCoins(bScore, isMoon);
+    const diff = aCoins - bCoins;
+    netA += diff;
+    rounds.push({ round: i + 1, aScore, bScore, aCoins, bCoins, diff });
+  }
+  return { netA, netB: -netA, rounds };
+}
+
+function getCeilingBracket(maxScore) {
+  if (maxScore <= 30) return '20-30';
+  if (maxScore <= 35) return '31-35';
+  if (maxScore <= 40) return '36-40';
+  if (maxScore <= 45) return '41-45';
+  if (maxScore <= 50) return '46-50';
+  if (maxScore <= 56) return '51-56';
+  return '57+';
 }
 
 function score1v1Series(entries, isMoonBattle = false) {
@@ -1781,20 +1890,54 @@ function getLive1v1BoxHTML() {
     </div>`;
   }
 
+  const getEntryVal = item => (typeof item === 'object' && item !== null ? Number(item.actualScore ?? item.score) : Number(item));
+  const stake = Number(ch?.stake ?? (isSab || isMoon1v1 ? 4 : 2));
+  const thisHandTier = get1v1TierCoins(currentHandTotal, isMoon1v1);
+  const thisHandTierStr = thisHandTier > 0 ? `+${thisHandTier}` : String(thisHandTier);
+  const thisHandColor = thisHandTier > 0 ? '#7ee787' : (thisHandTier < 0 ? '#ff8fa3' : '#cbd5e1');
+
+  // Sum only positive tier bonuses you have earned so far (completed hands + current hand)
+  const myTierTotal = mySeries.reduce(
+  (sum, s) => sum + get1v1TierCoins(getEntryVal(s), isMoon1v1),
+  0
+);
+const theirTierTotal = theirScores.reduce(
+  (sum, s) => sum + get1v1TierCoins(getEntryVal(s), isMoon1v1),
+  0
+);
+
+// Net coins so far (no Math.max clamping)
+const netCoinsSoFar = myTierTotal - theirTierTotal;
+const coinStr = netCoinsSoFar > 0 ? `+${netCoinsSoFar}` : String(netCoinsSoFar);
+const coinColor = netCoinsSoFar > 0 ? '#7ee787' : (netCoinsSoFar < 0 ? '#ff8fa3' : '#cbd5e1');
+
+const coinStatusHTML = `<span style="color:${coinColor}; font-weight:800;">${coinStr}${COIN}</span>`;
+
+  const isDoubleOrNothing = Boolean(
+    ch?.is_double_or_nothing || ch?.double_or_nothing || ch?.isDoubleOrNothing || stake >= 4
+  );
+  const donBadge = isDoubleOrNothing
+    ? ` <span style="display:inline-block; padding:1px 6px; margin-left:4px; border-radius:999px; background:#f59e0b; color:#1c1917; font-size:10px; font-weight:900; letter-spacing:0.3px;">⚡ DOUBLE OR NOTHING</span>`
+    : '';
+  const boxBorder = isDoubleOrNothing ? '1.5px solid #f59e0b' : '1px solid #f3d27a';
+  const boxBg = isDoubleOrNothing ? 'rgba(245,158,11,.14)' : 'rgba(0,0,0,.35)';
+  const boxShadow = isDoubleOrNothing ? '0 0 10px rgba(245,158,11,.25)' : 'none';
+
   const modeLabel = isSab
     ? `🔥 Sabotage 1v1 <button type="button" class="btn small" onclick="document.getElementById('help').click()" style="padding:1px 6px; font-size:10px; margin-left:4px;">?</button>`
     : (isMoon1v1 ? '🌙 Moon 1v1' : '⚔️ 1v1');
-  const scoreLabel = isSab ? '4-HAND CUMULATIVE' : 'CUMULATIVE TOP-3';
+  const scoreLabel = isDoubleOrNothing ? 'POT (2×)' : 'POT';
 
-  return `<div id="live-1v1-box" style="margin:6px 0 8px; padding:8px 10px; border:1px solid #f3d27a; border-radius:8px; background:rgba(0,0,0,.35); font-size:12px;">
+  return `<div id="live-1v1-box" style="margin:6px 0 8px; padding:8px 10px; border:${boxBorder}; border-radius:8px; background:${boxBg}; box-shadow:${boxShadow}; font-size:12px;">
     <div class="row" style="margin:0;">
       <div>
-        <b>${modeLabel} vs ${escapeHTML(rival)}</b> · Hand ${handNum}/4<br>
-        <span style="opacity:.85;">This hand: ${currentHandTotal} pts</span>
+        <b>${modeLabel} vs ${escapeHTML(rival)}</b>${donBadge} · Hand ${handNum}/4<br>
+        <span style="opacity:.9;">This hand: <b>${currentHandTotal} pts</b> (<b style="color:${thisHandColor};">${thisHandTierStr}${COIN}</b>)</span>
       </div>
       <div style="text-align:right;">
-        <div style="font-size:10px; opacity:.8;">${scoreLabel}</div>
-        <b style="font-size:14px; color:#f3d27a;">You: ${myScore}</b> · <span>Them: ${theirScore}</span>
+        <div style="font-size:10px; opacity:.85; color:${isDoubleOrNothing ? '#fbbf24' : 'inherit'}; font-weight:${isDoubleOrNothing ? '800' : '400'};">${scoreLabel}</div>
+        <div style="font-size:13px;">${coinStatusHTML}</div>
+        <div style="font-size:10px; opacity:.75;">Pts: You ${myScore} · Them ${theirScore}</div>
       </div>
     </div>
     ${graveyardHTML}
@@ -1893,6 +2036,87 @@ function getVerticalMeterHTML() {
   </div>`;
 }
 
+let oddsFilter = { open: false, r: null, s: null };
+
+function getCardOddsHTML() {
+  if (!game || game.cut || !settings.showCardOdds) return '';
+
+  // Remaining unseen cards in the deck right now
+  // (game.deck[0] is the face-up NEXT card, so unseen cards are game.deck.slice(1))
+  const unseen = game.deck.slice(1);
+  const totalUnseen = unseen.length;
+
+  let label = 'Card Odds';
+  let resultText = 'Tap to check';
+
+  if (oddsFilter.r !== null || oddsFilter.s !== null) {
+    const matches = unseen.filter(c =>
+      (oddsFilter.r === null || c.r === oddsFilter.r) &&
+      (oddsFilter.s === null || c.s === oddsFilter.s)
+    ).length;
+    const pct = totalUnseen > 0 ? ((matches / totalUnseen) * 100).toFixed(1) : '0.0';
+    const rLbl = oddsFilter.r !== null ? RANKS[oddsFilter.r - 1] : 'Any';
+    const sLbl = oddsFilter.s !== null ? SUITS[oddsFilter.s] : 'Any';
+    label = oddsFilter.r !== null && oddsFilter.s !== null
+      ? `${rLbl}${sLbl}`
+      : (oddsFilter.r !== null ? `Any ${rLbl}` : `Any ${sLbl}`);
+    resultText = `${matches}/${totalUnseen} (${pct}%)`;
+  }
+
+  const pickerHTML = oddsFilter.open ? `
+    <div class="odds-picker">
+      <div class="odds-picker-row">
+        <button type="button" class="odds-chip ${oddsFilter.r === null ? 'active' : ''}" data-odds-r="any">Any</button>
+        ${RANKS.map((rk, i) => `<button type="button" class="odds-chip ${oddsFilter.r === i + 1 ? 'active' : ''}" data-odds-r="${i + 1}">${rk}</button>`).join('')}
+      </div>
+      <div class="odds-picker-row">
+        <button type="button" class="odds-chip ${oddsFilter.s === null ? 'active' : ''}" data-odds-s="any">Any Suit</button>
+        ${SUITS.map((st, i) => `<button type="button" class="odds-chip ${i === 1 || i === 2 ? 'red' : ''} ${oddsFilter.s === i ? 'active' : ''}" data-odds-s="${i}">${st}</button>`).join('')}
+        <button type="button" class="odds-chip clear" id="odds-clear">Clear</button>
+      </div>
+    </div>` : '';
+
+  return `<div class="odds-box">
+    <button type="button" class="odds-toggle" id="odds-toggle-btn">
+      <span>🎯 <b>${escapeHTML(label)}</b></span>
+      <span class="odds-result">${resultText} ${oddsFilter.open ? '▲' : '▼'}</span>
+    </button>
+    ${pickerHTML}
+  </div>`;
+}
+
+function bindCardOddsEvents(main) {
+  const toggleBtn = main.querySelector('#odds-toggle-btn');
+  if (toggleBtn) {
+    toggleBtn.onclick = () => {
+      oddsFilter.open = !oddsFilter.open;
+      renderBoard();
+    };
+  }
+  main.querySelectorAll('[data-odds-r]').forEach(btn => {
+    btn.onclick = () => {
+      const val = btn.getAttribute('data-odds-r');
+      oddsFilter.r = val === 'any' ? null : Number(val);
+      renderBoard();
+    };
+  });
+  main.querySelectorAll('[data-odds-s]').forEach(btn => {
+    btn.onclick = () => {
+      const val = btn.getAttribute('data-odds-s');
+      oddsFilter.s = val === 'any' ? null : Number(val);
+      renderBoard();
+    };
+  });
+  const clearBtn = main.querySelector('#odds-clear');
+  if (clearBtn) {
+    clearBtn.onclick = () => {
+      oddsFilter.r = null;
+      oddsFilter.s = null;
+      renderBoard();
+    };
+  }
+}
+
 function renderBoard() {
   const main = root.querySelector('#main');
   if (!main) return;
@@ -1902,6 +2126,7 @@ function renderBoard() {
   main.innerHTML = `<div class="felt"><div class="trays">
       <div class="tray"><div class="lbl">NEXT CARD</div><div class="slot" id="next"></div></div>
       <div class="tray cut"><div class="lbl">CUT CARD</div><div class="slot" id="cut"></div></div></div>
+    ${getCardOddsHTML()}
     ${getLive1v1BoxHTML()}
     ${getSabotageDamageReportHTML()}
     <label class="row">🌙 Shoot the Moon ${game.moon ? '(ON)' : ''} <input type="checkbox" id="moon" ${game.moon ? 'checked' : ''} ${moonLocked ? 'disabled' : ''}></label>
@@ -1914,6 +2139,7 @@ function renderBoard() {
   const dismissBtn = main.querySelector('#dismiss-damage-report');
   if (dismissBtn) dismissBtn.onclick = () => { game.dismissedDamageReport = true; save('cotd_game', game); renderBoard(); };
   main.querySelector('#moon').onchange = e => { if (e.target.checked) { game.moon = true; save('cotd_game', game); renderBoard(); renderHud(); } };
+  bindCardOddsEvents(main);
   const grid = main.querySelector('#grid');
   for (let r = 0; r < 4; r++) {
     for (let c = 0; c < 5; c++) {
@@ -2162,17 +2388,15 @@ if (isSab) {
       const oScores = isChallenger ? (Array.isArray(freshCh.opponent_scores) ? freshCh.opponent_scores : []) : updatedArr;
 
       if (cScores.length >= 4 && oScores.length >= 4 && freshCh.status !== 'completed') {
+        const settled = settle1v1TierMatch(cScores, oScores, isMoonBattle);
         const cMetric = isSab ? sumAllHands1v1(cScores) : score1v1Series(cScores, isMoonBattle);
         const oMetric = isSab ? sumAllHands1v1(oScores) : score1v1Series(oScores, isMoonBattle);
         const stake = Number(freshCh.stake || 2);
-        const diff = Math.abs(cMetric - oMetric);
-        const marginWon = isSab ? Math.floor(diff / 4) : Math.floor(diff);
+        const marginWon = Math.abs(settled.netA);
 
         let winnerTag = 'TIE';
-        if (marginWon > 0) {
-          const challengerWins = isMoonBattle ? (cMetric < oMetric) : (cMetric > oMetric);
-          winnerTag = challengerWins ? freshCh.challenger_tag : freshCh.opponent_tag;
-        }
+        if (settled.netA > 0) winnerTag = freshCh.challenger_tag;
+        else if (settled.netA < 0) winnerTag = freshCh.opponent_tag;
 
         patch.status = 'completed';
         patch.challenger_avg = Number(cMetric.toFixed(2));
@@ -2892,6 +3116,7 @@ function showSettings() {
     <label class="row">Hidden Crib (Dramatic Flip) <input type="checkbox" data-k="hiddenCrib" ${settings.hiddenCrib ? 'checked' : ''}></label>
     <label class="row">Free Play Payout Meter <input type="checkbox" data-k="freePlayMeter" ${settings.freePlayMeter ? 'checked' : ''}></label>
     <label class="row">Points Left on Table <input type="checkbox" data-k="showCeiling" ${settings.showCeiling ? 'checked' : ''}></label>
+    <label class="row">Live Card Odds Picker <input type="checkbox" data-k="showCardOdds" ${settings.showCardOdds ? 'checked' : ''}></label>
     <label class="row">Quick Play <input type="checkbox" data-k="quick" ${settings.quick ? 'checked' : ''}></label>
     <label class="row">Show Why Points Scored <input type="checkbox" data-k="why" ${settings.why ? 'checked' : ''}></label>
     <label class="row">Scoring Animation Speed <span id="spv">${Number(settings.speed).toFixed(2)}s</span>
@@ -2900,7 +3125,7 @@ function showSettings() {
     settings[input.dataset.k] = input.checked;
     save('cotd_settings', settings);
     if (settings.music) ensureMusicPlaying(); else music.pause();
-    if (game && (input.dataset.k === 'freePlayMeter' || input.dataset.k === 'showCeiling')) renderBoard();
+    if (game && (input.dataset.k === 'freePlayMeter' || input.dataset.k === 'showCeiling' || input.dataset.k === 'showCardOdds')) renderBoard();
   });
   const mvSlider = m.querySelector('#mv');
   if (mvSlider) {
@@ -2929,7 +3154,10 @@ function showRules() {
     <h3>Crib of the Day Payouts</h3><p>Entry 1 Coin (+1 to the Daily Pot, starts at 10).<br>0–10: +10 · 11–20: −5 · 21–25: −2 · 26–30: −1 · 31–40: 0 · 41–45: +1 · 46–50: +5<br>
     51–55: split Pot 1 (40%) · 56+: split Pot 2 (60%), min 6 Coins each. Exact guess: +5 Coins.</p>
     <h3>Shooting the Moon</h3><p>Toggle anytime before placing the first card in Row 3 (9th slot). Goal: ≤10 points. Daily: ≤10 = +10 Coins, otherwise −5. A 0 enters the Hall of Fame.</p>
-<h3>1v1 Arena (Best 3 of 4)</h3><p>2-Coin pay-in per player (max 1 match per opponent per day). Each player plays 4 hands; your top 3 scores are averaged. Winner gets their 2 Coins back plus the rounded-down average lead.<br>
+<h3>1v1 Arena (Tier Bounty · 4 Hands)</h3><p>Each hand converts directly to a coin tier and settles net per hand (<b>Your Tier − Rival's Tier</b>) with no cap:<br>
+<b>Regular / Sabotage:</b> &lt;20: −5 · 20–25: −2 · 26–30: −1 · 31–40: 0 · 41–45: +1 · 46–50: +5 · 51+: +10<br>
+<b>Moon 1v1:</b> 0–5: +10 · 6–10: +5 · 11–14: +1 · 15–20: 0 · 21–25: −1 · 26–30: −2 · 31+: −5<br>
+Seeds are matched by <b>ceiling bracket</b> so both players face the same caliber boards.<br>
 <b>🌙 Moon 1v1 Toggle:</b> Challenge someone to a dedicated Shoot the Moon battle where the <b>lowest</b> 4-hand total wins—scoring <b>≤10</b> gives a built-in <b>−10 pt bonus</b>!<br>
 <b>🏆 56+ Monster Hand Bonus:</b> Scoring <b>56 or higher</b> in Regular or Sabotage 1v1 awards a built-in <b>+10 pt bonus</b> to your match total.<br>
 <b>Standard 1v1 Moon Gamble:</b> Toggle Shoot the Moon during a standard 1v1 hand—if you hit ≤10, it counts as <b>55 pts</b>! If you miss, it counts as your regular score, and if it is your dropped lowest hand, you take a <b>−2 pt</b> penalty on your 3-hand average.<br>
@@ -3052,7 +3280,42 @@ const myBoardStats = summarize1v1CeilingStats(myScores, isMoon1v1);
     ? `<div class="pot-banner">🤝 Match Tied · Stake Returned</div>`
     : `<div class="pot-banner">${won ? '🏆 Victory!' : '💀 Defeat'} <strong>${won ? `+${margin}` : `−${margin}`} Coins</strong></div>`;
 
-  modal(`<h2>📊 1v1 Match Recap</h2>
+  let sabotageBurnedSectionHTML = '';
+  let myBurnedCount = 0;
+  if (isSab && ch.status === 'completed') {
+    const sab = ch.sabotage_state || defaultSabotageState();
+    const myBurned = isChallenger ? (sab.cBurned || []) : (sab.oBurned || []);
+    const theirBurned = isChallenger ? (sab.oBurned || []) : (sab.cBurned || []);
+    myBurnedCount = myBurned.length;
+
+    const renderChips = cards => cards.length
+      ? cards.map(c => {
+          const isRed = c.s === 1 || c.s === 2;
+          return `<span class="grave-chip ${isRed ? 'red' : 'blk'}">${formatCardText(c)}</span>`;
+        }).join('')
+      : '<span style="opacity:.75; font-size:12px;">None</span>';
+
+    sabotageBurnedSectionHTML = `
+      <div style="margin-top:10px;">
+        <button type="button" class="btn small" id="toggle-recap-burned" style="width:100%;">
+          🔥 Show Deleted Cards (${myBurnedCount} from your deck)
+        </button>
+        <div id="recap-burned-panel" style="display:none; margin-top:8px; padding:10px; border-radius:8px; border:1px solid rgba(255,77,77,.45); background:rgba(28,6,8,.55);">
+          <div style="font-size:11px; font-weight:800; color:#ff8585; margin-bottom:6px;">
+            DELETED FROM YOUR DECK (${myBurnedCount})
+          </div>
+          <div class="grave-chips">${renderChips(myBurned)}</div>
+
+          <div style="font-size:11px; font-weight:800; color:#f3d27a; margin:10px 0 6px;">
+            DELETED FROM ${escapeHTML(rival)}'S DECK (${theirBurned.length})
+          </div>
+          <div class="grave-chips">${renderChips(theirBurned)}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  const m = modal(`<h2>📊 1v1 Match Recap</h2>
     <p style="font-size:12px; opacity:.85; margin:4px 0 8px;">
       <b>You (${escapeHTML(profile.tag)})</b> vs <b>${escapeHTML(rival)}</b> · ${isSab ? '🔥 Sabotage' : (isMoon1v1 ? '🌙 Moon' : '⚔️ Regular')}
     </p>
@@ -3080,7 +3343,20 @@ const myBoardStats = summarize1v1CeilingStats(myScores, isMoon1v1);
           <td><b style="color:${theirBoardStats.leftOnTable === 0 ? '#7ee787' : '#ff8fa3'};">${theirLeftText}</b></td>
         </tr>
       </tbody>
-    </table>`);
+    </table>
+    ${sabotageBurnedSectionHTML}`);
+
+  const toggleBurnedBtn = m.querySelector('#toggle-recap-burned');
+  const burnedPanel = m.querySelector('#recap-burned-panel');
+  if (toggleBurnedBtn && burnedPanel) {
+    toggleBurnedBtn.onclick = () => {
+      const opening = burnedPanel.style.display === 'none';
+      burnedPanel.style.display = opening ? 'block' : 'none';
+      toggleBurnedBtn.textContent = opening
+        ? '🙈 Hide Deleted Cards'
+        : `🔥 Show Deleted Cards (${myBurnedCount} from your deck)`;
+    };
+  }
 }
 
 function stats(scores, isMoon = false) {
@@ -3438,12 +3714,45 @@ let activeDataset = 'standard';
     const myScores = myGames.map(g => g.score);
     const allModeScores = allGames.filter(g => g.isMoonShot === isMoon).map(g => g.score);
 
+    const tiers = isMoon
+      ? [
+          { label: 'Moon Win (+10🪙)', range: '0–10',  test: s => s <= 10,              color: '#fde047' },
+          { label: 'Moon Miss (−5🪙)', range: '11+',   test: s => s > 10,               color: '#ff8fa3' },
+        ]
+      : [
+          { label: 'Lose Coins',      range: '≤ 30',   test: s => s <= 30,              color: '#ff8fa3' },
+          { label: 'Break Even (0)',  range: '31–40',  test: s => s >= 31 && s <= 40,   color: '#cbd5e1' },
+          { label: 'Small Win (+1🪙)', range: '41–45',  test: s => s >= 41 && s <= 45,   color: '#34d399' },
+          { label: 'Big Win (+5🪙)',   range: '46–50',  test: s => s >= 46 && s <= 50,   color: '#38bdf8' },
+          { label: 'Pot 1 (40%)',     range: '51–55',  test: s => s >= 51 && s <= 55,   color: '#fde047' },
+          { label: 'Pot 2 (60%)',     range: '56+',    test: s => s >= 56,              color: '#fef08a' },
+        ];
+
+    const pctText = (arr, fn) => arr.length
+      ? `${((arr.filter(fn).length / arr.length) * 100).toFixed(1)}%`
+      : '—';
+
+    const payoutOddsHTML = (myScores.length || allModeScores.length)
+      ? `<div style="margin:8px 0 4px;">
+          <div style="font-size:11px; font-weight:700; color:#f3d27a; margin-bottom:4px;">Empirical Payout Odds (${isMoon ? 'Moon' : 'Standard'})</div>
+          <table style="font-size:11px;">
+            <thead><tr><th>Outcome</th><th>Tier</th><th>Your Hit Rate</th><th>All Players</th></tr></thead>
+            <tbody>${tiers.map(t => `<tr>
+              <td style="color:${t.color}; font-weight:700;">${t.label}</td>
+              <td>${t.range}</td>
+              <td><b>${pctText(myScores, t.test)}</b></td>
+              <td style="opacity:.85;">${pctText(allModeScores, t.test)}</td>
+            </tr>`).join('')}</tbody>
+          </table>
+        </div>`
+      : '';
+
     m.querySelector('#personal-stats-body').innerHTML = `
       <h3>Your ${isMoon ? 'Shooting the Moon' : 'Standard Play'} Summary · ${escapeHTML(profile.tag)}</h3>
       <p>${statsSummary(myScores, isMoon)}</p>
       <p>All players · ${statsSummary(allModeScores, isMoon)}</p>
-      ${renderHistogramHTML(myScores, isMoon)}`;
-
+      ${renderHistogramHTML(myScores, isMoon)}
+      ${payoutOddsHTML}`;
     const pxInput = m.querySelector('#px');
     const pout = m.querySelector('#pout');
     if (myScores.length >= 2 && pxInput.value !== '') {
@@ -3578,7 +3887,32 @@ let activeDataset = 'standard';
           </tr>`;
         }).join('')}</tbody>
       </table>`;
-    } else {
+} else {
+      const brackets = [
+        { label: '20–30', min: 20, max: 30 },
+        { label: '31–35', min: 31, max: 35 },
+        { label: '36–40', min: 36, max: 40 },
+        { label: '41–45', min: 41, max: 45 },
+        { label: '46–50', min: 46, max: 50 },
+        { label: '51–56', min: 51, max: 56 },
+        { label: '57+',   min: 57, max: 999 },
+      ];
+      const bracketRowsHTML = brackets.map(b => {
+        const items = allAnalyzed.filter(a => a.maxScore >= b.min && a.maxScore <= b.max);
+        if (!items.length) return '';
+        const bAvgLeft = items.reduce((s, a) => s + a.left, 0) / items.length;
+        const bAvgEff = items.reduce((s, a) => s + a.efficiency, 0) / items.length;
+        const bPerf = items.filter(a => a.left === 0).length;
+        const leftColor = bAvgLeft <= 4 ? '#7ee787' : (bAvgLeft <= 8 ? '#fde047' : '#ff8fa3');
+        return `<tr>
+          <td><b>${b.label}</b></td>
+          <td>${items.length}</td>
+          <td style="color:${leftColor}; font-weight:700;">−${bAvgLeft.toFixed(1)}</td>
+          <td>${bAvgEff.toFixed(1)}%</td>
+          <td>${bPerf}/${items.length}</td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="5">No games in these brackets yet</td></tr>';
+
       body.innerHTML = `
         <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:6px; text-align:center; margin:6px 0;">
           <div style="padding:6px; border-radius:8px; background:rgba(0,0,0,.3);">
@@ -3596,6 +3930,13 @@ let activeDataset = 'standard';
         </div>
         <div style="font-size:12px; padding:6px 8px; border-radius:8px; background:rgba(255,45,85,.12); border:1px solid rgba(255,77,109,.35); margin-bottom:6px;">
           📍 <b>Most Common Mistake Placement:</b> <span style="color:#ff8fa3; font-weight:700;">${worstRowText}</span>
+        </div>
+        <div style="margin:8px 0 4px;">
+          <div style="font-size:11px; font-weight:700; color:#f3d27a; margin-bottom:4px;">Efficiency by Max Score Bracket</div>
+          <table style="font-size:11px;">
+            <thead><tr><th>Max</th><th>Games</th><th>Avg Left</th><th>Eff</th><th>Perfect</th></tr></thead>
+            <tbody>${bracketRowsHTML}</tbody>
+          </table>
         </div>`;
 
       tbl.innerHTML = `<table>
